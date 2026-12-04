@@ -1,0 +1,6 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+numpy>=1.25.0
+pandas>=2.0.0
+matplotlib>=3.8.0
+reportlab>=4.0.0
+yfinance>=0.2.30

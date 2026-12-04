@@ -1,0 +1,40 @@
+# 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+# Personal & Confidential Chat / Client Logs
+conversation.txt
+*conversation*
+*.png
+*.jpg
+*.jpeg
+*.log
+
+# Client specific files & reports
+*Nancy*
+*nancy*
+generate_client_pdf_report.py
+*.pdf
+
+# Python environment & cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.env
+.venv/
+env/
+venv/
+
+# Large raw binary data dumps (keep sample schemas & sweep results)
+data/NQF_*.csv
+data/NQF_*.scid
+data/range_bars_*.csv
+data/range_bars_*.scid
+data/backtest_trades.csv
+
+# Keep optimization sweep database
+!data/parameter_sweep_results.csv
+
+# OS specific files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

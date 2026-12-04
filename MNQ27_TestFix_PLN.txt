@@ -1,0 +1,2209 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+#include "sierrachart.h"
+
+SCDLLName("MNQ27 TestFix PLN")
+
+/*
+====================================================================================
+ WALL + DELTA TAIL STUDY
+====================================================================================
+ Logika (3 sluoksniai):
+
+ 1) SIENOS (WALL) RADIMAS
+    - Ieškoma kainos lygio, prie kurio per WallLookbackBars barų kaina priartėjo
+      (High arba Low pateko į WallTickTolerance nuo lygio) bent WallTouchCount kartų,
+      bet NEI vienas Close neuždarė už to lygio ribos (t.y. lygis "laikė").
+    - Rastas lygis saugomas kaip WallLevel + kryptis (Resistance / Support).
+
+ 2) DELTA TAIL PATVIRTINIMAS
+    - Kiekviename bare skaičiuojama delta = AskVolume - BidVolume (agresyvūs pirkėjai
+      vs pardavėjai). "Tail" = paskutinių DeltaTailBars barų delta suma ties siena.
+    - Jei kaina artėja prie Resistance (sienos iš viršaus), o pirkimo delta (tail)
+      SILPSTA (mažėja lyginant su ankstesniu tail'u > DeltaWeakenRatio kritimas),
+      tai laikoma absorbcijos/patvirtinimo signalu, kad siena greičiausiai laikys.
+    - Analogiškai Support atveju su pardavimo delta.
+
+ 3) ENTRY / EXIT
+    - Kai Wall + Delta Tail patvirtinimas sutampa IR kaina yra EntryZoneTicks
+      atstumu nuo sienos -> generuojamas LIMIT entry signalas
+      (Sell limit prie Resistance / Buy limit prie Support), EntryOffsetTicks
+      tick'ų atstumu nuo pačios sienos (kad gautum geresnę kainą).
+    - EXIT / invalidacija: jei kaina UŽDARO (Close) BreakoutConfirmBars barų iš eilės
+      už sienos ribos IR delta ta kryptimi auga (t.y. absorbcija nutrūko) ->
+      generuojamas "Wall Broken" signalas, kuris turi uždaryti poziciją nedelsiant.
+
+ PASTABA: ši versija generuoja SIGNALUS (subgraph plot + Alert), bet NEDEDA
+ realių order'ų automatiškai (sc.BuyEntry/sc.SellEntry užkomentuota apačioje).
+ Rekomenduojama pirma vizualiai patikrinti sienos ir delta tail logiką grafike,
+ tada įjungti automatinį vykdymą.
+
+ 4) LOSS COOLDOWN (Input_EnableLossCooldown)
+    - Po KIEKVIENO pralaimeto treido (bet kokio exit tipo: trailing stop, wall broken,
+      arba net TP su neigiamu PnL) - REALUS order'u siuntimas SUSTABDOMAS.
+    - Visa kita logika (sienos, delta, entry/stop/TP) toliau veikia NORMALIAI, tik
+      "popieriuje" - be realiu order'u. Tai leidzia strategijai toliau seketi rinka.
+    - Kai TOKS simuliuotas treidas uzsidaro su TEIGIAMU PnL (laimeta), realus
+      vykdymas AUTOMATISKAI atsinaujina nuo kito signalo.
+    - Isjungus si input'a (No), elgesys grizta prie senojo - kiekvienas signalas
+      visada siunciamas realiai (jei AutoTradingEnabled=Yes).
+
+ 5) DELTA SPIKE / FLIP EXIT (Input_EnableDeltaSpikeExit)
+    - Jei VIENAME bare Ask-Bid delta virsija vidurki (per Delta Spike Lookback Bars barus)
+      Delta Spike Multiple kartu PRIES musu poziciją - iseinam IS KARTO, be papildomu
+      patvirtinimu. Tai greiciausias is visu exit mechanizmu.
+
+ 6) STAGNATION / TIME-AT-WALL EXIT (Input_EnableStagnationExit)
+    - Sveika siena greitai atstumia kaina. Jei kaina "prilimpa" prie sienos (per
+      Stagnation Tolerance Ticks) daugiau nei Stagnation Bars is eiles - iseinam,
+      nelaukdami pramusimo.
+
+ 7) DOM / L2 DEPTH DECAY EXIT (Input_EnableDOMDepthExit) - REIKALAUJA Denali L2 (Level 2)
+    - Veikia TIK REAL-TIME/LIVE (replay'uje L2 knyga nerekonstruojama - blokas tada
+      tiesiog nieko nedaro, saugus no-op).
+    - Skenuoja DOM lygius (sc.GetAskMarketDepthEntryAtLevel / sc.GetBidMarketDepthEntryAtLevel)
+      ieskodamas lygio, kurio kaina sutampa su siena, fiksuoja pradinį tūrį, ir jei tas
+      tūris issenka daugiau nei DOM Depth Decay % - iseinam, kol siena dar formaliai
+      "laiko" pagal kainą, bet realiai jau tuscia.
+====================================================================================
+*/
+
+SCSFExport scsf_MNQ27_TestFix_PLN(SCStudyInterfaceRef sc)
+{
+    SCSubgraphRef Subgraph_WallLevel      = sc.Subgraph[0];
+    SCSubgraphRef Subgraph_DeltaTailConfirm = sc.Subgraph[1];
+    SCSubgraphRef Subgraph_EntryLong      = sc.Subgraph[2];
+    SCSubgraphRef Subgraph_EntryShort     = sc.Subgraph[3];
+    SCSubgraphRef Subgraph_WallBroken     = sc.Subgraph[4];
+    SCSubgraphRef Subgraph_DeltaTailValue = sc.Subgraph[5]; // pagalbinis, delta tail suma
+    SCSubgraphRef Subgraph_SupportLevel   = sc.Subgraph[6]; // apatine riba (Subgraph_WallLevel dabar = virsutine/resistance)
+    SCSubgraphRef Subgraph_StopLevel      = sc.Subgraph[7]; // trailing stop linija
+    SCSubgraphRef Subgraph_TakeProfit     = sc.Subgraph[8]; // pilna fiksacija prie priesingos sienos
+    SCSubgraphRef Subgraph_WallWeakening  = sc.Subgraph[9]; // ankstyvas ispejimas - siena silpsta
+
+    SCInputRef Input_WallLookbackBars   = sc.Input[0];
+    SCInputRef Input_WallTouchCount     = sc.Input[1];
+    SCInputRef Input_WallTickTolerance  = sc.Input[2];
+    SCInputRef Input_DeltaTailBars      = sc.Input[3];
+    SCInputRef Input_DeltaWeakenRatio   = sc.Input[4];
+    SCInputRef Input_EntryZoneTicks     = sc.Input[5];
+    SCInputRef Input_EntryOffsetTicks   = sc.Input[6];
+    SCInputRef Input_BreakoutConfirmBars = sc.Input[7];
+    SCInputRef Input_EnableAlerts       = sc.Input[8];
+    SCInputRef Input_StopTicks          = sc.Input[9];
+    SCInputRef Input_TrailingStepTicks  = sc.Input[10];
+    SCInputRef Input_UseTrailingStop    = sc.Input[11];
+    SCInputRef Input_TakeProfitOffsetTicks = sc.Input[12];
+    SCInputRef Input_Quantity           = sc.Input[13];
+    SCInputRef Input_EnableAutoTrading  = sc.Input[14];
+    SCInputRef Input_WallBreakBufferTicks = sc.Input[15];
+    SCInputRef Input_MaxScaleIns        = sc.Input[16];
+    SCInputRef Input_MinRangeWidthTicks = sc.Input[17];
+    SCInputRef Input_SecondEntryOffsetTicks = sc.Input[18];
+    SCInputRef Input_TrailingActivationTicks = sc.Input[19];
+    SCInputRef Input_RangeSampleBars = sc.Input[20];
+    SCInputRef Input_OrderInvalidationRangeMultiple = sc.Input[21];
+    SCInputRef Input_OrderInvalidationBars = sc.Input[22];
+    SCInputRef Input_UseTouchFilteredDelta = sc.Input[23];
+    SCInputRef Input_EnableLossCooldown = sc.Input[24];
+    SCInputRef Input_WallStrengthTrendBars = sc.Input[25];
+    SCInputRef Input_MaxPierceDepthTicks = sc.Input[26];
+    SCInputRef Input_EnableEarlyWallWeakenExit = sc.Input[27];
+    SCInputRef Input_EnableDeltaSpikeExit = sc.Input[28];
+    SCInputRef Input_DeltaSpikeLookbackBars = sc.Input[29];
+    SCInputRef Input_DeltaSpikeMultiple = sc.Input[30];
+    SCInputRef Input_EnableStagnationExit = sc.Input[31];
+    SCInputRef Input_StagnationBars = sc.Input[32];
+    SCInputRef Input_StagnationToleranceTicks = sc.Input[33];
+    SCInputRef Input_EnableDOMDepthExit = sc.Input[34];
+    SCInputRef Input_DOMDepthDecayPercent = sc.Input[35];
+    SCInputRef Input_ShowFootprintImbalance = sc.Input[36];
+    SCInputRef Input_ImbalanceRatioPercent = sc.Input[37];
+    SCInputRef Input_ImbalanceColor = sc.Input[38];
+    SCInputRef Input_AbsorptionVolFactor = sc.Input[39];
+    SCInputRef Input_AbsorptionColor = sc.Input[40];
+    SCInputRef Input_FootprintVisualBars = sc.Input[41];
+    SCInputRef Input_ShowCooldownBackground = sc.Input[42];
+    SCInputRef Input_CooldownBackgroundColor = sc.Input[43];
+    SCInputRef Input_SettingsProfileTag = sc.Input[44];
+    SCInputRef Input_EnableLevel3SweepEntry = sc.Input[45];
+    SCInputRef Input_Level3RangeMultiple = sc.Input[46];
+    SCInputRef Input_EnableMAEGiveupExit = sc.Input[47];
+    SCInputRef Input_MAEGiveupRangeMultiple = sc.Input[48];
+    SCInputRef Input_EnableTickLadder = sc.Input[49];
+    SCInputRef Input_LadderOrderCount = sc.Input[50];
+    SCInputRef Input_LadderTickSpacing = sc.Input[51];
+    SCInputRef Input_LadderMaxContracts = sc.Input[52];
+
+    if (sc.SetDefaults)
+    {
+        sc.GraphName = "MNQ27 TestFix PLN";
+        sc.StudyDescription = "Randa siena (support/resistance) kuri laiko kaina, "
+            "patvirtina delta tail silpnejimu ties siena, generuoja limit entry "
+            "signala salia sienos ir exit signala jei siena pramusama.";
+
+        sc.GraphRegion = 0; // pagrindiniame kainu grafike (sienos + entry taskai)
+        sc.AutoLoop = 1;
+        sc.MaintainVolumeAtPriceData = 1; // reikalinga Footprint Imbalance vizualizacijai (sc.VolumeAtPriceForBars)
+        sc.UsesMarketDepthData = 1; // reikalinga DOM/L2 Depth Decay Exit funkcijai (sc.GetAskMarketDepthEntryAtLevel/GetBid...)
+
+        // ---------- ORDER'U VALDYMO NUSTATYMAI (BUTINI 3 PAKOPU KOPECIOMS) ----------
+        // BE SIU TRIJU NUSTATYMU 2-as ir 3-ias limit order'iai NIEKADA neuzsipildo:
+        //  1) CancelAllOrdersOnEntriesAndReversals numatytai = 1, t.y. kai UZSIPILDO
+        //     pirmas entry order'is, Sierra Chart AUTOMATISKAI atsaukia visus kitus
+        //     laukiancius order'ius. Butent tai matesi Trade Activity Log'e, kur Limit
+        //     order'iai rodomi kaip "Cancelled" is karto po pirmo uzpildymo.
+        //  2) AllowMultipleEntriesInSameDirection numatytai = 0, t.y. antras entry ta
+        //     pacia kryptimi butu tiesiog ATMESTAS, net jei order'is islikty gyvas.
+        //  3) MaximumPositionAllowed numatytai = 1, t.y. neleidziama laikyti daugiau
+        //     nei 1 kontrakto - kopecios fiziskai negaletu susikaupti.
+        sc.CancelAllOrdersOnEntriesAndReversals = 0;
+        sc.AllowMultipleEntriesInSameDirection = 1;
+        // NUSTATOMA TIK CIA (SetDefaults) - Sierra Chart siuos sisteminius parametrus
+        // skaito studijos registracijos metu, tad keisti juos kas bara nera patikima.
+        // 25 = pakankamai 3 pakopoms + scale-in'ams net ir su keliais kontraktais.
+        sc.MaximumPositionAllowed = 30; // pakanka 27 kontraktu kopeciu ribai
+
+        Subgraph_WallLevel.Name = "Resistance Wall (virsus)";
+        Subgraph_WallLevel.DrawStyle = DRAWSTYLE_DASH;
+        Subgraph_WallLevel.PrimaryColor = RGB(255, 165, 0); // oranzine
+        Subgraph_WallLevel.LineWidth = 2;
+
+        Subgraph_SupportLevel.Name = "Support Wall (apacia)";
+        Subgraph_SupportLevel.DrawStyle = DRAWSTYLE_DASH;
+        Subgraph_SupportLevel.PrimaryColor = RGB(255, 165, 0); // ta pati oranzine - abi ribos
+        Subgraph_SupportLevel.LineWidth = 2;
+
+        Subgraph_DeltaTailConfirm.Name = "Delta Tail Confirm";
+        Subgraph_DeltaTailConfirm.DrawStyle = DRAWSTYLE_IGNORE;
+
+        Subgraph_EntryLong.Name = "Entry Long (Buy Limit)";
+        Subgraph_EntryLong.DrawStyle = DRAWSTYLE_ARROW_UP;
+        Subgraph_EntryLong.PrimaryColor = RGB(0, 255, 0);
+        Subgraph_EntryLong.LineWidth = 3;
+
+        Subgraph_EntryShort.Name = "Entry Short (Sell Limit)";
+        Subgraph_EntryShort.DrawStyle = DRAWSTYLE_ARROW_DOWN;
+        Subgraph_EntryShort.PrimaryColor = RGB(255, 0, 0);
+        Subgraph_EntryShort.LineWidth = 3;
+
+        Subgraph_WallBroken.Name = "Wall Broken (Exit)";
+        Subgraph_WallBroken.DrawStyle = DRAWSTYLE_ARROW_UP;
+        Subgraph_WallBroken.PrimaryColor = RGB(255, 0, 255);
+        Subgraph_WallBroken.LineWidth = 3;
+
+        Subgraph_DeltaTailValue.Name = "Delta Tail Value";
+        Subgraph_DeltaTailValue.DrawStyle = DRAWSTYLE_IGNORE;
+
+        Subgraph_StopLevel.Name = "Trailing Stop";
+        Subgraph_StopLevel.DrawStyle = DRAWSTYLE_DASH;
+        Subgraph_StopLevel.PrimaryColor = RGB(0, 220, 255); // ciano
+        Subgraph_StopLevel.LineWidth = 2;
+
+        Subgraph_TakeProfit.Name = "Take Profit (priesinga siena)";
+        Subgraph_TakeProfit.DrawStyle = DRAWSTYLE_ARROW_DOWN;
+        Subgraph_TakeProfit.PrimaryColor = RGB(255, 255, 0); // geltona
+        Subgraph_TakeProfit.LineWidth = 3;
+
+        Subgraph_WallWeakening.Name = "Wall Weakening Warning";
+        Subgraph_WallWeakening.DrawStyle = DRAWSTYLE_ARROW_UP;
+        Subgraph_WallWeakening.PrimaryColor = RGB(255, 140, 0); // ryskiai oranzine
+        Subgraph_WallWeakening.LineWidth = 2;
+
+        Input_WallLookbackBars.Name = "Wall Lookback Bars";
+        Input_WallLookbackBars.SetInt(30);
+
+        Input_WallTouchCount.Name = "Min Wall Touch Count";
+        Input_WallTouchCount.SetInt(2);
+
+        Input_WallTickTolerance.Name = "Wall Tick Tolerance";
+        Input_WallTickTolerance.SetInt(8);
+
+        Input_DeltaTailBars.Name = "Delta Tail Bars (suma)";
+        Input_DeltaTailBars.SetInt(5);
+
+        Input_DeltaWeakenRatio.Name = "Delta Weaken Ratio (0-1, kiek turi susilpneti)";
+        Input_DeltaWeakenRatio.SetFloat(0.8f);
+
+        Input_EntryZoneTicks.Name = "Entry Zone Ticks (kaip arti sienos ieskoti signalo)";
+        Input_EntryZoneTicks.SetInt(24);
+
+        Input_EntryOffsetTicks.Name = "Entry Offset Ticks (limit atstumas nuo sienos)";
+        Input_EntryOffsetTicks.SetInt(8);
+
+        Input_BreakoutConfirmBars.Name = "Breakout Confirm Bars (uzdarymu skaicius uz sienos)";
+        Input_BreakoutConfirmBars.SetInt(2);
+
+        Input_EnableAlerts.Name = "Enable Alerts";
+        Input_EnableAlerts.SetYesNo(1);
+
+        Input_StopTicks.Name = "Stop Distance - Range Multiple (kiek pilnu Range bar'u nuo geriausios kainos)";
+        Input_StopTicks.SetFloat(2.5f);
+
+        Input_TrailingStepTicks.Name = "Trailing Step Ticks (kas kiek tick'u trauktis stop'a)";
+        Input_TrailingStepTicks.SetInt(40);
+
+        Input_UseTrailingStop.Name = "Use Trailing Stop";
+        Input_UseTrailingStop.SetYesNo(1);
+
+        Input_TakeProfitOffsetTicks.Name = "Take Profit Offset Ticks (isein N tick'u pries siena, ne lygiai ties ja)";
+        Input_TakeProfitOffsetTicks.SetInt(16);
+
+        Input_Quantity.Name = "Order Quantity (kontraktai)";
+        Input_Quantity.SetInt(1);
+
+        Input_EnableAutoTrading.Name = "!!! ENABLE AUTO TRADING (siuncia realius order'us) !!!";
+        Input_EnableAutoTrading.SetYesNo(1);
+
+        Input_WallBreakBufferTicks.Name = "Wall Break Buffer Ticks (kiek tick'u UZ ribos leidzia Close, kad siena vis dar galiotu)";
+        Input_WallBreakBufferTicks.SetInt(24);
+
+        Input_MaxScaleIns.Name = "Max Scale-Ins (kiek kartu leisti pasipildyti prie stipresnes sienos)";
+        Input_MaxScaleIns.SetInt(2);
+
+        Input_MinRangeWidthTicks.Name = "Min Range Width Ticks (min atstumas tarp resistance ir support, kad butu verta ieiti)";
+        Input_MinRangeWidthTicks.SetInt(160);
+
+        Input_SecondEntryOffsetTicks.Name = "Second Entry Offset Ticks (antras order'as toliau nuo sienos, didesne fill tikimybe)";
+        Input_SecondEntryOffsetTicks.SetInt(16);
+
+        Input_TrailingActivationTicks.Name = "Trailing Activation - Range Multiple (kiek pilnu Range bar'u turi nueiti kaina palankiai, kad prasidetu trailing)";
+        Input_TrailingActivationTicks.SetFloat(1.0f);
+
+        Input_RangeSampleBars.Name = "Range Sample Bars (kiek barus imti Range bar dydziui apskaiciuoti)";
+        Input_RangeSampleBars.SetInt(20);
+
+        Input_UseTouchFilteredDelta.Name = "Use Touch-Filtered Delta (skaiciuoti delta tik is baru, kurie realiai lietė siena)";
+        Input_UseTouchFilteredDelta.SetYesNo(0);
+
+        Input_OrderInvalidationRangeMultiple.Name = "Cancel Pending Order - Range Multiple (kiek pilnu Range bar'u kaina gali nueiti nuo sienos, kol dar galiojantis neuzsipildzes order'as)";
+        Input_OrderInvalidationRangeMultiple.SetFloat(1.75f);
+
+        Input_OrderInvalidationBars.Name = "Cancel Pending Order - Max Bars Waiting (0 = neribota, tik atstumas sprendzia)";
+        Input_OrderInvalidationBars.SetInt(15);
+
+        Input_EnableLossCooldown.Name = "Enable Loss Cooldown (po pralaimeto treido - REALUS vykdymas STABDOMAS, tik simuliacija, kol simuliuotas treidas laimi)";
+        Input_EnableLossCooldown.SetYesNo(0);
+
+        Input_WallStrengthTrendBars.Name = "Wall Strength Trend Bars (kiek baru lyginti pierce gyliui - 0 = isjungta)";
+        Input_WallStrengthTrendBars.SetInt(10);
+
+        Input_MaxPierceDepthTicks.Name = "Max Pierce Depth Ticks (nuo kiek tick'u prasibrovimas uz sienos laikomas reiksmingu)";
+        Input_MaxPierceDepthTicks.SetInt(50);
+
+        Input_EnableEarlyWallWeakenExit.Name = "Enable Early Wall-Weaken Exit (isjungti poziciją ANKSCIAU, nei siena pilnai pramusama)";
+        Input_EnableEarlyWallWeakenExit.SetYesNo(1);
+
+        Input_EnableDeltaSpikeExit.Name = "Enable Delta Spike Exit (staigus agresyvus 1-baro delta suolis pries poziciją)";
+        Input_EnableDeltaSpikeExit.SetYesNo(0);
+
+        Input_DeltaSpikeLookbackBars.Name = "Delta Spike - Lookback Bars (vidutines delta apskaiciavimui)";
+        Input_DeltaSpikeLookbackBars.SetInt(10);
+
+        Input_DeltaSpikeMultiple.Name = "Delta Spike - Multiple (kiek kartu virs vidurkio delta laikoma 'spike')";
+        Input_DeltaSpikeMultiple.SetFloat(3.0f);
+
+        Input_EnableStagnationExit.Name = "Enable Stagnation Exit (jei kaina 'prilimpa' prie sienos per daug baru)";
+        Input_EnableStagnationExit.SetYesNo(0);
+
+        Input_StagnationBars.Name = "Stagnation - Bars At Wall (kiek baru is eiles kaina gali stovėti prie sienos)";
+        Input_StagnationBars.SetInt(4);
+
+        Input_StagnationToleranceTicks.Name = "Stagnation - Tolerance Ticks (per kiek tick'u nuo sienos laikoma 'stovi prie sienos')";
+        Input_StagnationToleranceTicks.SetInt(14);
+
+        Input_EnableDOMDepthExit.Name = "Enable DOM/L2 Depth Decay Exit (reikalauja Denali Level 2 duomenu, veikia TIK REAL-TIME/LIVE)";
+        Input_EnableDOMDepthExit.SetYesNo(1);
+
+        Input_DOMDepthDecayPercent.Name = "DOM Depth Decay % (kiek % limitinio tūrio prie sienos turi issekti, kad exit'intu)";
+        Input_DOMDepthDecayPercent.SetInt(85);
+
+        Input_ShowFootprintImbalance.Name = "Show Footprint Imbalance (bid/ask disbalansas kiekvienam kainos lygiui bare)";
+        Input_ShowFootprintImbalance.SetYesNo(1);
+
+        Input_ImbalanceRatioPercent.Name = "Imbalance Ratio % (nuo kelis kartu vienas srautas turi virsyti kita, kad butu pazymetas; 300 = 3x)";
+        Input_ImbalanceRatioPercent.SetInt(300);
+
+        Input_ImbalanceColor.Name = "Imbalance Spalva";
+        Input_ImbalanceColor.SetColor(RGB(0, 150, 255));
+
+        Input_AbsorptionVolFactor.Name = "Absorption Vol Factor (kiek kartu virs bario vidurkio tūrio prie vieno kainos lygio, kad butu 'absorbcija')";
+        Input_AbsorptionVolFactor.SetFloat(3.0f);
+
+        Input_AbsorptionColor.Name = "Absorption Spalva";
+        Input_AbsorptionColor.SetColor(RGB(255, 215, 0));
+
+        Input_FootprintVisualBars.Name = "Footprint Visual - Bars Back (kiek paskutiniu baru rodyti footprint vizualizacija, dėl performanso)";
+        Input_FootprintVisualBars.SetInt(50);
+
+        Input_ShowCooldownBackground.Name = "Show Cooldown Background (pilkas fonas baruose, kai Loss Cooldown aktyvus)";
+        Input_ShowCooldownBackground.SetYesNo(1);
+
+        Input_CooldownBackgroundColor.Name = "Cooldown Background Spalva";
+        Input_CooldownBackgroundColor.SetColor(RGB(128, 128, 128));
+
+        Input_SettingsProfileTag.Name = "Settings Profile Tag (laisvas tekstas, pvz. 'v1-stop2.5' - irasomas i kiekviena CSV eilute testu palyginimui)";
+        Input_SettingsProfileTag.SetString("mnq27-ladder");
+
+        Input_EnableLevel3SweepEntry.Name = "Enable Level 3 Sweep Entry (trecias order'as UZ sienos, gaudo sweep&reclaim)";
+        Input_EnableLevel3SweepEntry.SetYesNo(1);
+
+        Input_Level3RangeMultiple.Name = "Level 3 Sweep Depth - Range Multiple (kiek Range bar'u UZ sienos statomas 3-ias order'as)";
+        Input_Level3RangeMultiple.SetFloat(0.40f);
+
+        Input_EnableMAEGiveupExit.Name = "Enable MAE Giveup Exit (duomenimis pagristas 'atsisakymo' slenkstis vietoj fiksuoto stop'o)";
+        Input_EnableMAEGiveupExit.SetYesNo(1);
+
+        Input_MAEGiveupRangeMultiple.Name = "MAE Giveup - Range Multiple (jei MAE virsija sita Range karta, iseinam neatidėliojant)";
+        Input_MAEGiveupRangeMultiple.SetFloat(2.5f);
+
+        Input_EnableTickLadder.Name = "Enable Tick Ladder (vietoj 3 pakopu - tankios kopecios po 1 tick'a)";
+        Input_EnableTickLadder.SetYesNo(1);
+
+        Input_LadderOrderCount.Name = "Ladder Order Count (kiek limit order'iu statyti is eiles)";
+        Input_LadderOrderCount.SetInt(10);
+
+        Input_LadderTickSpacing.Name = "Ladder Tick Spacing (kas kiek tick'u kitas order'is; 1 = kas tick'a)";
+        Input_LadderTickSpacing.SetInt(1);
+
+        Input_LadderMaxContracts.Name = "Ladder Max Contracts (VISO kontraktu riba; 27k USD / 1k = 27)";
+        Input_LadderMaxContracts.SetInt(27);
+
+        return;
+    }
+
+    int LookbackBars = Input_WallLookbackBars.GetInt();
+    int TouchCount = Input_WallTouchCount.GetInt();
+    int Tolerance = Input_WallTickTolerance.GetInt();
+    int DeltaTailBars = Input_DeltaTailBars.GetInt();
+    float WeakenRatio = Input_DeltaWeakenRatio.GetFloat();
+    int EntryZoneTicks = Input_EntryZoneTicks.GetInt();
+    int EntryOffsetTicks = Input_EntryOffsetTicks.GetInt();
+    int BreakoutConfirmBars = Input_BreakoutConfirmBars.GetInt();
+    float StopDistanceRangeMultiple = Input_StopTicks.GetFloat();
+    int TrailingStepTicks = Input_TrailingStepTicks.GetInt();
+    bool UseTrailingStop = (Input_UseTrailingStop.GetYesNo() != 0);
+    int TakeProfitOffsetTicks = Input_TakeProfitOffsetTicks.GetInt();
+    int OrderQuantity = Input_Quantity.GetInt();
+    bool AutoTradingEnabled = (Input_EnableAutoTrading.GetYesNo() != 0);
+    int WallBreakBufferTicks = Input_WallBreakBufferTicks.GetInt();
+    int MaxScaleIns = Input_MaxScaleIns.GetInt();
+    int MinRangeWidthTicks = Input_MinRangeWidthTicks.GetInt();
+    int SecondEntryOffsetTicks = Input_SecondEntryOffsetTicks.GetInt();
+    float TrailingActivationRangeMultiple = Input_TrailingActivationTicks.GetFloat();
+    int RangeSampleBars = Input_RangeSampleBars.GetInt();
+    bool UseTouchFilteredDelta = (Input_UseTouchFilteredDelta.GetYesNo() != 0);
+    float OrderInvalidationRangeMultiple = Input_OrderInvalidationRangeMultiple.GetFloat();
+    int OrderInvalidationBars = Input_OrderInvalidationBars.GetInt();
+    bool EnableLossCooldown = (Input_EnableLossCooldown.GetYesNo() != 0);
+    int WallStrengthTrendBars = Input_WallStrengthTrendBars.GetInt();
+    int MaxPierceDepthTicks = Input_MaxPierceDepthTicks.GetInt();
+    bool EnableEarlyWallWeakenExit = (Input_EnableEarlyWallWeakenExit.GetYesNo() != 0);
+    bool EnableDeltaSpikeExit = (Input_EnableDeltaSpikeExit.GetYesNo() != 0);
+    int DeltaSpikeLookbackBars = Input_DeltaSpikeLookbackBars.GetInt();
+    float DeltaSpikeMultiple = Input_DeltaSpikeMultiple.GetFloat();
+    bool EnableStagnationExit = (Input_EnableStagnationExit.GetYesNo() != 0);
+    int StagnationBars = Input_StagnationBars.GetInt();
+    int StagnationToleranceTicks = Input_StagnationToleranceTicks.GetInt();
+    bool EnableDOMDepthExit = (Input_EnableDOMDepthExit.GetYesNo() != 0);
+    int DOMDepthDecayPercent = Input_DOMDepthDecayPercent.GetInt();
+    bool ShowFootprintImbalance = (Input_ShowFootprintImbalance.GetYesNo() != 0);
+    int ImbalanceRatioPercent = Input_ImbalanceRatioPercent.GetInt();
+    COLORREF ImbalanceColor = Input_ImbalanceColor.GetColor();
+    float AbsorptionVolFactor = Input_AbsorptionVolFactor.GetFloat();
+    COLORREF AbsorptionColor = Input_AbsorptionColor.GetColor();
+    int FootprintVisualBars = Input_FootprintVisualBars.GetInt();
+    bool ShowCooldownBackground = (Input_ShowCooldownBackground.GetYesNo() != 0);
+    COLORREF CooldownBackgroundColor = Input_CooldownBackgroundColor.GetColor();
+    SCString SettingsProfileTag = Input_SettingsProfileTag.GetString();
+    bool EnableLevel3SweepEntry = (Input_EnableLevel3SweepEntry.GetYesNo() != 0);
+    float Level3RangeMultiple = Input_Level3RangeMultiple.GetFloat();
+    bool EnableMAEGiveupExit = (Input_EnableMAEGiveupExit.GetYesNo() != 0);
+    float MAEGiveupRangeMultiple = Input_MAEGiveupRangeMultiple.GetFloat();
+    bool EnableTickLadder = (Input_EnableTickLadder.GetYesNo() != 0);
+    int LadderOrderCount = Input_LadderOrderCount.GetInt();
+    int LadderTickSpacing = Input_LadderTickSpacing.GetInt();
+    int LadderMaxContracts = Input_LadderMaxContracts.GetInt();
+
+    int Index = sc.Index;
+
+    // ---------- VISOS PERSISTENT BUSENOS NULINIMAS PILNO PERSKAICIAVIMO PRADZIOJE ----------
+    // SVARBU: ACSIL persistent kintamieji (sc.GetPersistentInt/Float) NEISSIVALO automatiskai
+    // kai grafikas perkraunamas (Reload & Recalculate) ar keiciami study input'ai - jie islieka
+    // is ankstesnes sesijos (tai oficialiai patvirtinta Sierra Chart dokumentacijoje - butent
+    // del to ten rekomenduojama tikrinti "if (sc.Index == 0)" savo state'ui nulinti). Be sio
+    // bloko, backtest/replay galetu prasideti su "pakibusia" busena is ankstesnes sesijos,
+    // iskraipant pirmuosius signalus. SVARBU: sis blokas turi buti PRIES bet kokia ankstyva
+    // 'return' salyga, kitaip Index==0 bare niekada nebutu pasiektas.
+    if (Index == 0)
+    {
+        sc.GetPersistentInt(1) = 0;   // p_InLong
+        sc.GetPersistentInt(2) = 0;   // p_InShort
+        sc.GetPersistentFloat(2) = 0.0f; // p_StopLevel
+        sc.GetPersistentFloat(1) = 0.0f; // p_EntryPrice
+        sc.GetPersistentInt(3) = 0;   // p_ScaleInCount
+        sc.GetPersistentInt(4) = 0;   // p_WallTouchesUsed
+        sc.GetPersistentInt(5) = 0;   // p_PartialExitDone
+        sc.GetPersistentInt(6) = 0;   // p_EntryBarIndex
+        sc.GetPersistentInt(7) = 0;   // p_ExtendedTargetActive
+        sc.GetPersistentFloat(3) = 0.0f; // p_ExtendedTargetPrice
+        sc.GetPersistentInt(8) = -1;  // p_LastOrderSentBarIndex
+        sc.GetPersistentFloat(4) = 0.0f; // p_LastOrderWallLevel
+        sc.GetPersistentInt(9) = 0;   // p_CooldownActive
+        sc.GetPersistentInt(10) = 0;  // p_StagnationBarsRes
+        sc.GetPersistentInt(11) = 0;  // p_StagnationBarsSup
+        sc.GetPersistentFloat(5) = 0.0f; // p_InitialWallDepth
+        sc.GetPersistentInt(12) = 0;  // p_PositionConfirmed
+        sc.GetPersistentFloat(6) = 0.0f; // p_MaxAdverseTicks
+        sc.GetPersistentFloat(7) = 0.0f; // p_MaxFavorableTicks
+        sc.GetPersistentInt(13) = 0;  // p_TradeBarsHeld
+        sc.GetPersistentInt(14) = 0;  // p_RealMaxQty - didziausias REALUS kontraktu kiekis treido metu
+        sc.GetPersistentFloat(8) = 0.0f; // p_RealAvgPrice - REALI vidutine uzpildymo kaina is brokerio
+        sc.GetPersistentInt(15) = -1; // p_LastFootprintBar - paskutinis baras, kuriam valyti piesiniai
+    }
+
+    if (Index < LookbackBars + DeltaTailBars + 2)
+        return;
+
+    float TickSize = sc.TickSize;
+
+    // ---------- RANGE BAR DYDZIO NUSTATYMAS (naudojama Stop ir Trailing Activation) ----------
+    // Apskaiciuojam vidutini Range bar dydi (High-Low) is paskutiniu RangeSampleBars barus,
+    // kad Stop Distance ir Trailing Activation butu isreiksti kaip "kiek pilnu Range bar'u",
+    // o ne fiksuotas tick'u skaicius, kuri reiketu rankiniu budu perskaiciuoti kiekvienam
+    // simboliui/Range dydziui.
+    float AvgRangeSum = 0.0f;
+    int AvgRangeCount = 0;
+    for (int i = 0; i < RangeSampleBars; i++)
+    {
+        int idx = Index - i;
+        if (idx < 0) break;
+        AvgRangeSum += (sc.High[idx] - sc.Low[idx]);
+        AvgRangeCount++;
+    }
+    float AvgRangeBarSizeTicks = (AvgRangeCount > 0) ? (AvgRangeSum / AvgRangeCount) / TickSize : 0.0f;
+    float StopTicks = AvgRangeBarSizeTicks * StopDistanceRangeMultiple;
+    float TrailingActivationTicksDynamic = AvgRangeBarSizeTicks * TrailingActivationRangeMultiple;
+
+    // APSAUGA: jei del bet kokios priezasties (pvz. neipprastai "plokscias" duomenu segmentas)
+    // AvgRangeBarSizeTicks iseitu 0 arba beveik 0, StopTicks/TrailingActivation taip pat butu 0 -
+    // o tai reikstu Stop-Loss order'a lygiai ant Entry kainos (uzsidarytu is karto). Numatytas
+    // apsauginis minimumas - bent WallTickTolerance*2 tick'u - apsaugo nuo sio krastutinio atvejo.
+    float MinSafetyFloorTicks = (float)(Tolerance * 2);
+    if (StopTicks < MinSafetyFloorTicks) StopTicks = MinSafetyFloorTicks;
+    if (TrailingActivationTicksDynamic < MinSafetyFloorTicks) TrailingActivationTicksDynamic = MinSafetyFloorTicks;
+
+    // ---------- PERSISTENT BUSENA (isilaiko tarp bar'u) trailing stop'ui ----------
+    int& p_InLong        = sc.GetPersistentInt(1);
+    int& p_InShort        = sc.GetPersistentInt(2);
+    float& p_EntryPrice   = sc.GetPersistentFloat(1);
+    float& p_StopLevel    = sc.GetPersistentFloat(2);
+    int& p_ScaleInCount   = sc.GetPersistentInt(3); // kiek papildymu jau padaryta siame trade cikle
+    int& p_WallTouchesUsed = sc.GetPersistentInt(4); // paskutines panaudotos sienos touch'u skaicius
+    int& p_PartialExitDone = sc.GetPersistentInt(5); // ar jau nuimta puse pozicijos prie artimiausios sienos
+    int& p_EntryBarIndex = sc.GetPersistentInt(6); // kuriame bare ivyko paskutinis entry (apsaugai nuo tuoj pat exit)
+    int& p_ExtendedTargetActive = sc.GetPersistentInt(7); // ar TP taikinys perkeltas i tolimesne siena
+    float& p_ExtendedTargetPrice = sc.GetPersistentFloat(3); // tolimesnes sienos kaina, jei extended
+    int& p_LastOrderSentBarIndex = sc.GetPersistentInt(8); // apsauga nuo order'u spam'o per-tick tame paciame bare
+    float& p_LastOrderWallLevel = sc.GetPersistentFloat(4); // prie kokios sienos kainos paskutini karta siustas order'as - jei siena nepasikeite, order'o nekeiciam
+    int& p_CooldownActive = sc.GetPersistentInt(9); // 1 = po pralaimeto treido - realus vykdymas sustabdytas, veikia tik simuliacija
+    int& p_StagnationBarsRes = sc.GetPersistentInt(10); // kiek baru is eiles kaina "prilipusi" prie resistance (short pozicijoje)
+    int& p_StagnationBarsSup = sc.GetPersistentInt(11); // kiek baru is eiles kaina "prilipusi" prie support (long pozicijoje)
+    float& p_InitialWallDepth = sc.GetPersistentFloat(5); // DOM/L2 limitinio tūrio baseline prie sienos, uzfiksuotas trade pradzioje
+    int& p_PositionConfirmed = sc.GetPersistentInt(12); // 1 = brokeris PATVIRTINO, kad order'as realiai uzsipilde (ne tik pending)
+    float& p_MaxAdverseTicks = sc.GetPersistentFloat(6); // MAE - blogiausias tick'u atstumas PRIES poziciją nuo Entry (visada >= 0)
+    float& p_MaxFavorableTicks = sc.GetPersistentFloat(7); // MFE - geriausias tick'u atstumas PALANKIAI nuo Entry (visada >= 0)
+    int& p_TradeBarsHeld = sc.GetPersistentInt(13);
+    int& p_RealMaxQty = sc.GetPersistentInt(14);       // didziausias REALUS kiekis, koki broker'is rode per si treida
+    float& p_RealAvgPrice = sc.GetPersistentFloat(8);  // REALI vidutine uzpildymo kaina (ne teorine limito kaina) // kiek baru isbuvo pozicijoje - naudinga analizei
+
+    // AutoTradingActive = ar sia akimirka LEIDZIAMA siusti REALIUS order'us.
+    // Jei EnableLossCooldown ijungtas IR esame cooldown busenoje (po pralaimejimo,
+    // dar nesulaukta simuliuoto laimejimo) - realus vykdymas ISJUNGIAMAS, bet VISA
+    // kita logika (sienos, delta, p_InLong/p_InShort, stop/TP) veikia TOLIAU kaip
+    // paprastai - tiesiog "popieriuje" (simuliacijoje), kad galetume nustatyti,
+    // kada simuliuotas treidas taptu laimeta, ir tada vel grazinti realu vykdyma.
+    bool AutoTradingActive = AutoTradingEnabled && (!EnableLossCooldown || !p_CooldownActive);
+
+    // ---------- VIZUALIZACIJA A: COOLDOWN FONAS (pilki barai kol Loss Cooldown aktyvus) ----------
+    // Kiekvienam barui, kuriame p_CooldownActive == 1, nupiesiamas pilkas fono staciakampis
+    // per visa kainu asies aukšti (nuo 0 iki labai didelio skaiciaus - Sierra Chart tai
+    // automatiskai apkerpa pagal matoma grafiko sriti). LineNumber susietas su Index, tad
+    // sc.UseTool tiesiog atnaujina ta pati piesini pakartotinai apdorojant ta pati bara
+    // (UTAM_ADD_OR_ADJUST), o ne kuria dublikatus. Kai cooldown isjungiamas tame bare,
+    // esamas piesinys istrinamas, kad fonas neliktu "iestrigias".
+    if (ShowCooldownBackground)
+    {
+        int CooldownLineNumber = 900000000 + Index; // atskiras, toli izoliuotas diapazonas (zr. Footprint fix zemiau)
+        if (p_CooldownActive)
+        {
+            s_UseTool CooldownRect;
+            CooldownRect.Clear();
+            CooldownRect.ChartNumber = sc.ChartNumber;
+            CooldownRect.DrawingType = DRAWING_RECTANGLEHIGHLIGHT;
+            CooldownRect.BeginDateTime = sc.BaseDateTimeIn[Index];
+            CooldownRect.EndDateTime = sc.BaseDateTimeIn[Index];
+            CooldownRect.BeginValue = 0.0f;
+            CooldownRect.EndValue = 999999.0f;
+            CooldownRect.Color = CooldownBackgroundColor;
+            CooldownRect.SecondaryColor = CooldownBackgroundColor;
+            CooldownRect.TransparencyLevel = 80;
+            CooldownRect.LineNumber = CooldownLineNumber;
+            CooldownRect.AddMethod = UTAM_ADD_OR_ADJUST;
+            sc.UseTool(CooldownRect);
+        }
+        else
+        {
+            sc.DeleteACSChartDrawing(sc.ChartNumber, TOOL_DELETE_CHARTDRAWING, CooldownLineNumber);
+        }
+    }
+
+    // ---------- VIZUALIZACIJA B: FOOTPRINT IMBALANCE (bid/ask disbalansas kiekviename kainos lygyje) ----------
+    // Naudoja TIKRA Sierra Chart Volume-at-Price API (sc.VolumeAtPriceForBars), NE fiksuotą
+    // tick-per-tick ciklą kaip ankstesniame bandyme. Del performanso:
+    //  1) Praleidziama VISA Istorinio perskaiciavimo faze (!sc.IsFullRecalculation) - piesiniai
+    //     pradedami rodyti tik nuo to momento, kai grafikas jau uzkrautas ir eina live/replay.
+    //  2) Piesiama TIK paskutiniems FootprintVisualBars barams (numatyta 50).
+    //  3) SVARBU: vien apriboti piesima NEPAKANKA - sc.UseTool irasyti piesiniai LIEKA
+    //     grafike amzinai, net kai baras isslenka is 50 baru lango. Prekiaujant kelias
+    //     dienas susikauptu desimtys tukstanciu nebenaudojamu staciakampiu ir grafikas
+    //     smarkiai suletetu arba uzsaltu. Todel zemiau, kai atsiranda NAUJAS baras,
+    //     istrinam piesinius to baro, kuris ka tik isslinko is matomo lango.
+    if (ShowFootprintImbalance && !sc.IsFullRecalculation && sc.VolumeAtPriceForBars != NULL)
+    {
+        int& p_LastFootprintBar = sc.GetPersistentInt(15);
+        if (Index > p_LastFootprintBar)
+        {
+            int ExpiredBar = Index - FootprintVisualBars;
+            if (ExpiredBar >= 0)
+            {
+                // Kiekvienas baras naudoja 256 LineNumber slot'us (zr. formule zemiau),
+                // tad istrinam visa to baro diapazona.
+                for (int lt = 0; lt < 256; lt++)
+                    sc.DeleteACSChartDrawing(sc.ChartNumber, TOOL_DELETE_CHARTDRAWING,
+                                             100000000 + ExpiredBar * 256 + lt);
+            }
+            p_LastFootprintBar = Index;
+        }
+    }
+
+    if (ShowFootprintImbalance && !sc.IsFullRecalculation && Index >= sc.ArraySize - FootprintVisualBars
+        && sc.VolumeAtPriceForBars != NULL) // apsauga nuo NULL rodykles / crash, jei VAP duomenys dar neuzkrauti
+    {
+        int VAPCount = sc.VolumeAtPriceForBars->GetSizeAtBarIndex(Index);
+        float BarHigh = sc.High[Index];
+        float BarLow = sc.Low[Index];
+        double AvgVolPerLevel = (BarHigh > BarLow) ?
+            (double)sc.Volume[Index] / ((BarHigh - BarLow) / TickSize + 1.0) : (double)sc.Volume[Index];
+
+        for (int VAPIndex = 0; VAPIndex < VAPCount; VAPIndex++)
+        {
+            const s_VolumeAtPriceV2* p_VAP = NULL;
+            if (!sc.VolumeAtPriceForBars->GetVAPElementAtIndex(Index, VAPIndex, &p_VAP) || p_VAP == NULL)
+                continue;
+
+            float LevelPrice = p_VAP->PriceInTicks * TickSize;
+            unsigned int BidVol = p_VAP->BidVolume;
+            unsigned int AskVol = p_VAP->AskVolume;
+            if (BidVol == 0 && AskVol == 0) continue;
+
+            double RatioPercent = 0.0;
+            if (AskVol > BidVol && BidVol > 0) RatioPercent = 100.0 * AskVol / BidVol;
+            else if (BidVol > AskVol && AskVol > 0) RatioPercent = 100.0 * BidVol / AskVol;
+            else if (BidVol > 0 && AskVol == 0) RatioPercent = 999.0; // vienpusis srautas
+            else if (AskVol > 0 && BidVol == 0) RatioPercent = 999.0;
+
+            bool IsAbsorption = ((double)(BidVol + AskVol) >= AvgVolPerLevel * AbsorptionVolFactor);
+            bool IsImbalance = (RatioPercent >= (double)ImbalanceRatioPercent);
+
+            if (!IsAbsorption && !IsImbalance) continue;
+
+            COLORREF DrawColor = IsAbsorption ? AbsorptionColor : ImbalanceColor;
+            int LevelTicks = (int)((LevelPrice - BarLow) / TickSize + 0.5f);
+
+            s_UseTool VAPRect;
+            VAPRect.Clear();
+            VAPRect.ChartNumber = sc.ChartNumber;
+            VAPRect.DrawingType = DRAWING_RECTANGLEHIGHLIGHT;
+            VAPRect.BeginDateTime = sc.BaseDateTimeIn[Index];
+            VAPRect.EndDateTime = sc.BaseDateTimeIn[Index];
+            VAPRect.BeginValue = LevelPrice;
+            VAPRect.EndValue = LevelPrice + TickSize;
+            VAPRect.Color = DrawColor;
+            VAPRect.SecondaryColor = DrawColor;
+            VAPRect.TransparencyLevel = 55;
+            VAPRect.LineNumber = 100000000 + Index * 256 + LevelTicks;
+            // FIX: anksciau 64 slot'u/bara nepakako - MNQ range bar'ai ~150-160 tick'u
+            // dydzio, tad LevelTicks virsijantis 64 uzliptu ant SEKANCIO bar'o piesiniu
+            // (persidengimas/korupcija). Taip pat anksciau 700000+... diapazonas
+            // KIRTOSI su Cooldown fono 800000+Index diapazonu apie Index~1580+ (t.y.
+            // po ~savaites-dvieju prekybos) - dabar abu naudoja placiai atskirtus
+            // diapazonus (100M+ ir 900M+), kurie niekada nepersidengs jokiam realiam
+            // Index dydziui.
+            VAPRect.AddMethod = UTAM_ADD_OR_ADJUST;
+            sc.UseTool(VAPRect);
+        }
+    }
+
+    // ---------- REGISTER TRADE RESULT (win/loss) - valdo Loss Cooldown busena ----------
+    // Kviesim siame lambda's kiekviename PILNAME pozicijos uzdaryme (ne scale-in/partial),
+    // paduodami PnL tick'ais (teigiamas = laimeta, neigiamas = pralaimeta). Jei EnableLossCooldown
+    // isjungtas, funkcija nieko nedaro - senas elgesys islieka nepakitęs.
+    auto RegisterTradeResult = [&](float PnLTicks)
+    {
+        if (!EnableLossCooldown) return;
+
+        if (PnLTicks >= 0.0f)
+        {
+            if (p_CooldownActive)
+            {
+                p_CooldownActive = 0;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: COOLDOWN OFF - treidas laimetas, realus vykdymas ATNAUJINTAS");
+            }
+        }
+        else
+        {
+            if (!p_CooldownActive)
+            {
+                p_CooldownActive = 1;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: COOLDOWN ON - treidas pralaimetas, realus vykdymas STABDOMAS iki simuliuoto laimejimo");
+            }
+        }
+    };
+
+    // ---------- MAE/MFE STEBEJIMAS (kiekviename bare, kol esame pozicijoje) ----------
+    // MAE (Maximum Adverse Excursion) = didziausias tick'u atstumas, kuriuo kaina
+    // NUEJO PRIES poziciją per visa jos gyvavima - BUTENT sitas skaicius reikalingas
+    // norint moksliskai (ne is akies) parinkti idealu Stop Distance. Jei placiam
+    // treidu rinkiniui pamatysime, kad DAUGUMA LAIMETU treidu MAE nevirsijo, pvz.,
+    // 1.8x Range, o zymi dalis PRALAIMETU treidu MAE virsijo 3x Range prieš galutinai
+    // apsisukdami - tai reiskia, kad Stop=1.8-2.0x isgelbetu dauguma laimetuju ir
+    // vis tiek anksciau iskirptu tikruosius pralaimejimus.
+    // ---------- REALIOS POZICIJOS FIKSAVIMAS (kiekis + vidutine uzpildymo kaina) ----------
+    // PROBLEMA, KURIA TAI SPRENDZIA: iki siol zurnalas rase TIK tick'u skirtuma nuo
+    // TEORINES limito kainos (p_EntryPrice), visiskai nezinodamas:
+    //   a) ar order'is apskritai uzsipilde,
+    //   b) KIEK kontraktu realiai uzsipilde (su 3 pakopu kopeciomis gali buti 1, 2 ar 3),
+    //   c) kokia buvo REALI vidutine uzpildymo kaina (su slippage).
+    // Del to zurnalo PnL galejo smarkiai skirtis nuo tikro saskaitos rezultato.
+    // Dabar kiekviename bare, kol esame pozicijoje, nuskaitom broker'io duomenis ir
+    // isimenam DIDZIAUSIA per treida matyta kieki bei paskutine zinoma vidutine kaina.
+    // Veikia tik gyvame bare (Index == sc.ArraySize-1), nes istorijoje broker'io
+    // pozicijos duomenu nera.
+    if ((p_InLong || p_InShort) && Index == sc.ArraySize - 1)
+    {
+        s_SCPositionData RealPos;
+        sc.GetTradePosition(RealPos);
+        int AbsQty = (RealPos.PositionQuantity < 0) ? -RealPos.PositionQuantity : RealPos.PositionQuantity;
+        if (AbsQty > p_RealMaxQty) p_RealMaxQty = AbsQty;
+        if (RealPos.AveragePrice > 0.0f) p_RealAvgPrice = (float)RealPos.AveragePrice;
+    }
+
+    if (p_InShort)
+    {
+        float AdverseTicks = (sc.High[Index] - p_EntryPrice) / TickSize;
+        float FavorableTicks = (p_EntryPrice - sc.Low[Index]) / TickSize;
+        if (AdverseTicks > p_MaxAdverseTicks) p_MaxAdverseTicks = AdverseTicks;
+        if (FavorableTicks > p_MaxFavorableTicks) p_MaxFavorableTicks = FavorableTicks;
+        p_TradeBarsHeld++;
+    }
+    else if (p_InLong)
+    {
+        float AdverseTicks = (p_EntryPrice - sc.Low[Index]) / TickSize;
+        float FavorableTicks = (sc.High[Index] - p_EntryPrice) / TickSize;
+        if (AdverseTicks > p_MaxAdverseTicks) p_MaxAdverseTicks = AdverseTicks;
+        if (FavorableTicks > p_MaxFavorableTicks) p_MaxFavorableTicks = FavorableTicks;
+        p_TradeBarsHeld++;
+    }
+
+
+    // ---------- CSV TREIDU ZURNALAS (kiekvienam UZBAIGTAM treidui) ----------
+    // Irasoma i: <Sierra Chart Data Folder>\TomoWallMAX_TradeLog.csv
+    // SVARBU: kiekviena eilute nesa NE TIK treido rezultata, bet ir VISUS pagrindinius
+    // nustatymus, kurie buvo aktyvus tuo metu (+ ProfileTag lauka). Tai leidzia:
+    //  1) Testuoti KELIS skirtingus nustatymu rinkinius is eiles (kiekvienam prieš testa
+    //     pakeisti "Settings Profile Tag" i unikalu varda, pvz. "v1-stop2.5", "v2-stop2.0"),
+    //  2) Atsiusti VISA sukaupta CSV (is keliu skirtingu testu) analizei - grupuojant
+    //     pagal ProfileTag galima tiksliai palyginti, koks nustatymu rinkinys realiai
+    //     davė geriausia win-rate/PnL/MAE santyki, be jokio spejimo.
+    auto LogClosedTradeToCSV = [&](const char* ExitReason, const char* Direction, float PnLTicks)
+    {
+        // BUG FIX: jei p_EntryPrice yra 0 (nevalidus - reiskia RegisterTradeResult/exit blokas
+        // suveike anksciau, nei p_EntryPrice buvo realiai priskirta), NELOGINAM - toks irasas
+        // butu "fantomas" su absurdiskai dideliu PnLTicks (nes skaiciuojama nuo 0 kainos).
+        // Vis tiek isvalom skaitiklius, kad neuztruktu i kita treida.
+        if (p_EntryPrice <= 0.0f)
+        {
+            p_MaxAdverseTicks = 0.0f;
+            p_MaxFavorableTicks = 0.0f;
+            p_TradeBarsHeld = 0;
+            return;
+        }
+
+        // PAPILDOMA APSAUGA (backstop): joks realus treidas su siais Stop/Range
+        // parametrais negali pagristai virsyti kelis desimtis tukstanciu tick'u. Jei
+        // PnLTicks absurdiskai didelis (galimai NEZINOMAS busimas bug'as, ne tik jau
+        // istaisytas StopLevel=0 atvejis), NELOGINAM fantomo ir persergejam alert'u.
+        if (fabs(PnLTicks) > 20000.0f)
+        {
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: PERSPEJIMAS - absurdiskai didelis PnL apskaiciuotas, treidas NEloginamas (galimas bug'as)");
+            p_MaxAdverseTicks = 0.0f;
+            p_MaxFavorableTicks = 0.0f;
+            p_TradeBarsHeld = 0;
+            return;
+        }
+
+        // ---------- ZURNALO FAILAS ATSKIRAS KIEKVIENAM REZIMUI ----------
+        // Anksciau visi rezimai raso i VIENA faila, todel replay testai, simuliacija ir
+        // reali saskaita susimaisydavo, o statistika tapdavo beverte. Dabar kiekvienas
+        // rezimas turi savo faila:
+        //   _REPLAY.csv - kai sukamas istorinis replay (sc.IsReplayRunning() == true)
+        //   _SIM.csv    - kai realaus laiko prekyba, bet i simuliacine saskaita
+        //   _LIVE.csv   - kai realiai siunciama brokeriui (TIKRI PINIGAI)
+        const char* TradeMode = sc.IsReplayRunning() ? "REPLAY"
+                              : (sc.GlobalTradeSimulationIsOn ? "SIM" : "LIVE");
+
+        SCString FilePath = sc.DataFilesFolder();
+        if (sc.IsReplayRunning())
+            FilePath += "\\TomoWallMAX_TradeLog_REPLAY.csv";
+        else if (sc.GlobalTradeSimulationIsOn)
+            FilePath += "\\TomoWallMAX_TradeLog_SIM.csv";
+        else
+            FilePath += "\\TomoWallMAX_TradeLog_LIVE.csv";
+
+        bool FileExists = false;
+        FILE* CheckFile = fopen(FilePath.GetChars(), "r");
+        if (CheckFile != NULL) { FileExists = true; fclose(CheckFile); }
+
+        FILE* LogFile = fopen(FilePath.GetChars(), "a");
+        if (LogFile != NULL)
+        {
+            if (!FileExists)
+            {
+                fprintf(LogFile,
+                    "DateTime,Symbol,TradeMode,ProfileTag,Direction,EntryPrice,ExitReason,PnLTicks,MAE_Ticks,MFE_Ticks,BarsHeld,RangeBarSizeTicks,"
+                    "RealQty,RealAvgPrice,RealPnLTicks,"
+                    "StopRangeMultiple,TrailingActivationRangeMultiple,WallTickTolerance,MinWallTouchCount,EntryZoneTicks,"
+                    "DeltaWeakenRatio,MinRangeWidthTicks,WallBreakBufferTicks,MaxScaleIns,MaxPierceDepthTicks,WallStrengthTrendBars,"
+                    "StagnationBars,StagnationToleranceTicks,DeltaSpikeMultiple,DOMDepthDecayPercent\n");
+            }
+
+            SCDateTime BarDT = sc.BaseDateTimeIn[Index];
+            int Year, Month, Day, Hour, Minute, Second;
+            BarDT.GetDateTimeYMDHMS(Year, Month, Day, Hour, Minute, Second);
+
+            // RealPnLTicks - PnL, apskaiciuotas nuo REALIOS vidutines uzpildymo kainos.
+            // Jei broker'io duomenu nebuvo (replay istorijoje arba order'is neuzsipilde),
+            // p_RealAvgPrice liks 0 ir cia irasom 0 - taip CSV analizeje bus AISKIAI matyti,
+            // kurie irasai turi patvirtinta reali uzpildyma, o kurie tik teorini.
+            float RealPnLTicks = 0.0f;
+            if (p_RealAvgPrice > 0.0f)
+            {
+                bool WasShort = (Direction[0] == 'S'); // "Short" vs "Long" - be strcmp priklausomybes
+                RealPnLTicks = WasShort
+                    ? (p_RealAvgPrice - sc.Close[Index]) / TickSize
+                    : (sc.Close[Index] - p_RealAvgPrice) / TickSize;
+            }
+
+            fprintf(LogFile,
+                "%04d-%02d-%02d %02d:%02d:%02d,%s,%s,%s,%s,%.2f,%s,%.2f,%.2f,%.2f,%d,%.2f,"
+                "%d,%.2f,%.2f,"
+                "%.2f,%.2f,%d,%d,%d,"
+                "%.2f,%d,%d,%d,%d,%d,"
+                "%d,%d,%.2f,%d\n",
+                Year, Month, Day, Hour, Minute, Second,
+                sc.Symbol.GetChars(), TradeMode, SettingsProfileTag.GetChars(), Direction, p_EntryPrice, ExitReason, PnLTicks,
+                p_MaxAdverseTicks, p_MaxFavorableTicks, p_TradeBarsHeld, AvgRangeBarSizeTicks,
+                p_RealMaxQty, p_RealAvgPrice, RealPnLTicks,
+                StopDistanceRangeMultiple, TrailingActivationRangeMultiple, Tolerance, TouchCount, EntryZoneTicks,
+                WeakenRatio, MinRangeWidthTicks, WallBreakBufferTicks, MaxScaleIns, MaxPierceDepthTicks, WallStrengthTrendBars,
+                StagnationBars, StagnationToleranceTicks, DeltaSpikeMultiple, DOMDepthDecayPercent);
+
+            fclose(LogFile);
+        }
+
+        p_MaxAdverseTicks = 0.0f;
+        p_MaxFavorableTicks = 0.0f;
+        p_TradeBarsHeld = 0;
+        p_RealMaxQty = 0;
+        p_RealAvgPrice = 0.0f;
+    };
+
+    // ---------- MAE GIVEUP EXIT (duomenimis pagristas "atsisakymo" slenkstis) ----------
+    // ANALIZE (2026-08 treidu zurnalas, 97 treidai): sujungus visus instrumentus,
+    // kai MAE pasiekia ~1.5-2.0x Range bar dydzio, atsigavimo tikimybe krenta beveik
+    // iki NULIO (2.0-3.0x zonoje: 0% Win Rate is 6 treidu, vid. PnL -203 tick'u).
+    // Tuo tarpu dabartinis fiksuotas Stop Distance (2.5x) yra DIDESNIS uz sita riba,
+    // t.y. kartais laukia ilgiau, nei duomenys rodo prasminga. Sitas blokas veikia
+    // NEPRIKLAUSOMAI nuo (papildomai prie) fiksuoto Stop/Trailing - kas suveikia
+    // PIRMIAU (mazesnis atstumas), tas ir iseina.
+    if (EnableMAEGiveupExit && AvgRangeBarSizeTicks > 0.0f)
+    {
+        float MAERangeMult = p_MaxAdverseTicks / AvgRangeBarSizeTicks;
+        if (MAERangeMult >= MAEGiveupRangeMultiple)
+        {
+            if (p_InShort)
+            {
+                RegisterTradeResult((p_EntryPrice - sc.Close[Index]) / TickSize);
+                LogClosedTradeToCSV("MAEGiveup", "Short", (p_EntryPrice - sc.Close[Index]) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: MAE GIVEUP EXIT (Short) - virsyta duomenimis pagrista atsisakymo riba");
+                p_InShort = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                p_StagnationBarsRes = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+            else if (p_InLong)
+            {
+                RegisterTradeResult((sc.Close[Index] - p_EntryPrice) / TickSize);
+                LogClosedTradeToCSV("MAEGiveup", "Long", (sc.Close[Index] - p_EntryPrice) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: MAE GIVEUP EXIT (Long) - virsyta duomenimis pagrista atsisakymo riba");
+                p_InLong = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                p_StagnationBarsSup = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+
+
+    // PROBLEMA, KURI TAISOMA (v1): anksciau p_InLong/p_InShort buvo nustatomi IS KARTO
+    // siunciant limit order'i, NEPRIKLAUSOMAI nuo to, ar order'as realiai uzsipilde.
+    // PROBLEMA, KURI TAISOMA (v2 - order spam ciklas): kadangi entry blokas nustato
+    // p_InShort/p_InLong = 1 JAU SIGNALO MOMENTU (dar prieš užpildymą - žr. sekcija 4),
+    // šis sync blokas anksciau KLAIDINGAI interpretuodavo "dar neuzsipildzes pending
+    // order'as" (RealQty==0, bet p_InShort==1) kaip "order'as nepavyko" ir RESETINDAVO
+    // visa busena (isskaitant p_LastOrderWallLevel=0) - o tai per kita bara priversdavo
+    // WallLevelChanged=true, kas atsaukdavo IR ISKART SIUSDAVO NAUJA order'a IS NAUJO.
+    // Jei kaina keletą barų neuzpildydavo limito, tai suksdavo begalini cancel->resend
+    // ciklą kiekviena nauja bara.
+    // SPRENDIMAS: naudojame atskirą p_PositionConfirmed vėliavėlę, kuri tampa 1 TIK kai
+    // broker'is patvirtina RealQty != 0 (t.y. order'as REALIAI uzsipilde). Kol order'as
+    // tik "pending" (p_PositionConfirmed dar 0), sis blokas NIEKO neresetina - ta atsakomybe
+    // priklauso 0b) blokui (atsaukimas pagal atstuma/laika). Resetinam TIK jei anksciau
+    // BUVO patvirtinta uzpildyta pozicija, o dabar broker'is jau rodo Flat (t.y. pozicija
+    // buvo realiai uzdaryta - stop/TP/rankiniu budu).
+    // Sinchronizacija atliekama TIK dabartiniame (gyvame) bare, kad neperrasytu istorines
+    // busenos perskaiciuojant visa istorija is naujo.
+    if (AutoTradingActive && Index == sc.ArraySize - 1)
+    {
+        s_SCPositionData PositionData;
+        sc.GetTradePosition(PositionData);
+        int RealQty = PositionData.PositionQuantity;
+
+        if (RealQty == 0)
+        {
+            // Resetinam TIK jei anksciau turejome BROKERIO PATVIRTINTA pozicija. Jei tai
+            // vis dar tik pending (niekad nebuvo patvirtinta), nieko nedarome - taip
+            // isvengiam order cancel/resend spam ciklo kol laukiame uzpildymo.
+            // PASTABA: netikrinam (p_InLong || p_InShort) cia papildomai, nes exit blokai
+            // (stop/TP/wall-broken/stagnation/delta-spike/DOM-decay) JAU patys nunulina
+            // p_InLong/p_InShort uzdarydami pozicija - jei ir tikrintume, p_PositionConfirmed
+            // niekad nebutu isvalytas ir liktu klaidingai "istrigias" ties 1.
+            if (p_PositionConfirmed)
+            {
+                p_InLong = 0;
+                p_InShort = 0;
+                p_PositionConfirmed = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                // BUG FIX: sitas resetas anksciau NEISVALYDAVO MAE/MFE/BarsHeld, todel
+                // jei pozicija uzsidarydavo BUTENT per si (broker-sync) kelia, o ne per
+                // musu paciu exit blokus (RegisterTradeResult/LogClosedTradeToCSV), sie
+                // skaitikliai KAUPDAVOSI per KELIS is eiles treidus, iskraipydami CSV
+                // zurnalo BarsHeld/MAE/MFE reiksmes (kartais iki simto tukstanciu baru!).
+                p_MaxAdverseTicks = 0.0f;
+                p_MaxFavorableTicks = 0.0f;
+                p_TradeBarsHeld = 0;
+            }
+        }
+        else if (RealQty > 0)
+        {
+            p_InLong = 1; p_InShort = 0; p_PositionConfirmed = 1;
+        }
+        else // RealQty < 0
+        {
+            p_InShort = 1; p_InLong = 0; p_PositionConfirmed = 1;
+        }
+    }
+
+    // ---------- 0b) PENDING (NEUZSIPILDZIUSIO) LIMIT ORDER ATSAUKIMAS ----------
+    // PROBLEMA: jei limit order'as pastatytas prie sienos, bet kaina nuo jos nutolsta
+    // (siena buvo per silpna arba impulsas per stiprus ir kaina "pralekia" pro sali,
+    // negrizdama uzpildyti order'o), order'as be sio bloko liktu kabeti biržoje
+    // neapibreztai ilgai - ir gali uzsipildyti veliau, jau visiskai kitokioje situacijoje,
+    // arba tiesiog blokuoti marza/riziką be reikalo.
+    // Sprendimas: jei esame FLAT (realios pozicijos nera) IR turime "gyva" pending order'a
+    // (p_LastOrderWallLevel != 0), o kaina nutole nuo tos sienos daugiau nei
+    // OrderInvalidationRangeMultiple * (vidutinis Range bar dydis) ARBA order'as laukia
+    // ilgiau nei OrderInvalidationBars barų (jei > 0) - atsaukiam viska ir isvalom busena,
+    // kad kita signalas galetu pastatyti nauja, aktualesne order'a.
+    if (AutoTradingActive && Index == sc.ArraySize - 1 && !p_InLong && !p_InShort && p_LastOrderWallLevel != 0.0f)
+    {
+        s_SCPositionData PositionDataCheck;
+        sc.GetTradePosition(PositionDataCheck);
+
+        if (PositionDataCheck.PositionQuantity == 0)
+        {
+            float DistanceFromWallTicks = fabs(sc.Close[Index] - p_LastOrderWallLevel) / TickSize;
+            float MaxDistanceTicks = AvgRangeBarSizeTicks * OrderInvalidationRangeMultiple;
+            int BarsWaiting = Index - p_LastOrderSentBarIndex;
+
+            bool TooFar = (MaxDistanceTicks > 0.0f) && (DistanceFromWallTicks > MaxDistanceTicks);
+            bool TooLong = (OrderInvalidationBars > 0) && (BarsWaiting > OrderInvalidationBars);
+
+            if (TooFar || TooLong)
+            {
+                sc.CancelAllOrders();
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_ExtendedTargetActive = 0;
+
+                if (Input_EnableAlerts.GetYesNo())
+                {
+                    SCString CancelMsg;
+                    if (TooFar)
+                        CancelMsg.Format("Wall Delta Tail: PENDING ORDER ATSAUKTAS - kaina nutole %.1f tick'u nuo sienos (limitas %.1f)", DistanceFromWallTicks, MaxDistanceTicks);
+                    else
+                        CancelMsg.Format("Wall Delta Tail: PENDING ORDER ATSAUKTAS - laukta %d barus be uzpildymo", BarsWaiting);
+                    sc.SetAlert(1, CancelMsg);
+                }
+            }
+        }
+    }
+
+    // ---------- 1) DELTA (Ask - Bid volume) kiekvienam barui ----------
+    // sc.AskVolume / sc.BidVolume yra standartiniai ACSIL laukai (jei duomenu tiekejas
+    // teikia bid/ask volume; jei ne, galima pakeisti i sc.UpTickVolume/DownTickVolume)
+    float CurrentDelta = (float)(sc.AskVolume[Index] - sc.BidVolume[Index]);
+
+    // Delta tail suma - paskutiniu N barų delta suma
+    float DeltaTailSum = 0.0f;
+    for (int i = 0; i < DeltaTailBars; i++)
+    {
+        int idx = Index - i;
+        if (idx < 0) break;
+        DeltaTailSum += (float)(sc.AskVolume[idx] - sc.BidVolume[idx]);
+    }
+    Subgraph_DeltaTailValue[Index] = DeltaTailSum;
+
+    // ankstesnis tail (pries siena pasieke) palyginimui - stumiam langa atgal DeltaTailBars
+    float PrevDeltaTailSum = 0.0f;
+    for (int i = DeltaTailBars; i < DeltaTailBars * 2; i++)
+    {
+        int idx = Index - i;
+        if (idx < 0) break;
+        PrevDeltaTailSum += (float)(sc.AskVolume[idx] - sc.BidVolume[idx]);
+    }
+
+    // ---------- 2) SIENOS (WALL) PAIESKA ----------
+    // Paprastas metodas: sudedam High/Low reiksmes i "bucket"-us pagal TickSize*Tolerance
+    // ir ziurim, kuris bucket'as buvo paliestas daugiausiai kartu per LookbackBars,
+    // BET niekada nebuvo pramustas (Close neuzdare uz jo).
+
+    struct WallCandidate
+    {
+        float Level;
+        int TouchCount;
+        bool IsResistance; // true = kaina bandyta pralauzti is apacios (siena virsuje)
+    };
+
+    // Ieskome atskirai virsutines (resistance) ir apatines (support) sienos
+    float BestResLevel = 0.0f; int BestResTouches = 0;
+    float BestSupLevel = 0.0f; int BestSupTouches = 0;
+
+    for (int base = Index - LookbackBars; base <= Index; base++)
+    {
+        if (base < 0) continue;
+        float CandidateHigh = sc.High[base];
+        float CandidateLow  = sc.Low[base];
+
+        // --- tikrinam CandidateHigh kaip potenciali resistance ---
+        {
+            int touches = 0;
+            bool broken = false;
+            float tol = Tolerance * TickSize;
+            float breakBuf = WallBreakBufferTicks * TickSize;
+            for (int j = Index - LookbackBars; j <= Index; j++)
+            {
+                if (j < 0) continue;
+                if (sc.High[j] >= CandidateHigh - tol && sc.High[j] <= CandidateHigh + tol)
+                    touches++;
+                if (sc.Close[j] > CandidateHigh + breakBuf)
+                    broken = true; // uzdare gerokai virs sio lygio - nebe siena
+            }
+            if (!broken && touches >= TouchCount && touches > BestResTouches)
+            {
+                BestResTouches = touches;
+                BestResLevel = CandidateHigh;
+            }
+        }
+
+        // --- tikrinam CandidateLow kaip potenciali support ---
+        {
+            int touches = 0;
+            bool broken = false;
+            float tol = Tolerance * TickSize;
+            float breakBuf = WallBreakBufferTicks * TickSize;
+            for (int j = Index - LookbackBars; j <= Index; j++)
+            {
+                if (j < 0) continue;
+                if (sc.Low[j] >= CandidateLow - tol && sc.Low[j] <= CandidateLow + tol)
+                    touches++;
+                if (sc.Close[j] < CandidateLow - breakBuf)
+                    broken = true;
+            }
+            if (!broken && touches >= TouchCount && touches > BestSupTouches)
+            {
+                BestSupTouches = touches;
+                BestSupLevel = CandidateLow;
+            }
+        }
+    }
+
+    // Dabar NEBERENKAME tik vienos artimiausios sienos - abi (support IR resistance)
+    // rodomos ir naudojamos VIENU METU kaip prekybos RANGE / dezute, nuo ribos iki ribos.
+    float ClosePrice = sc.Close[Index];
+    bool HaveRes = (BestResTouches >= TouchCount);
+    bool HaveSup = (BestSupTouches >= TouchCount);
+
+    Subgraph_WallLevel[Index]   = HaveRes ? BestResLevel : 0.0f; // virsutine riba
+    Subgraph_SupportLevel[Index] = HaveSup ? BestSupLevel : 0.0f; // apatine riba
+
+    if (!HaveRes && !HaveSup)
+        return;
+
+    // ---------- 2b) SEKANCIOS (TOLIMESNES) SIENOS PAIESKA - galimam target extension ----------
+    // Ieskom KITOS sienos UZ jau rastos (BestResLevel/BestSupLevel), ta pacia kryptimi,
+    // kuri taip pat atitinka Min Wall Touch Count. Naudojama TIK jei TP momentu delta
+    // rodo, kad momentum tesiasi - tada taikinys gali buti perkeltas cia, o ne fiksuojama iskart.
+    float NextResLevel = 0.0f; int NextResTouches = 0; bool HaveNextRes = false;
+    float NextSupLevel = 0.0f; int NextSupTouches = 0; bool HaveNextSup = false;
+
+    if (HaveRes)
+    {
+        for (int base = Index - LookbackBars; base <= Index; base++)
+        {
+            if (base < 0) continue;
+            float CandidateHigh = sc.High[base];
+            if (CandidateHigh <= BestResLevel) continue; // turi buti UZ jau rastos sienos
+
+            int touches = 0;
+            bool broken = false;
+            float tol = Tolerance * TickSize;
+            float breakBuf = WallBreakBufferTicks * TickSize;
+            for (int j = Index - LookbackBars; j <= Index; j++)
+            {
+                if (j < 0) continue;
+                if (sc.High[j] >= CandidateHigh - tol && sc.High[j] <= CandidateHigh + tol)
+                    touches++;
+                if (sc.Close[j] > CandidateHigh + breakBuf)
+                    broken = true;
+            }
+            if (!broken && touches >= TouchCount)
+            {
+                // renkames ARCIAUSIA tokia siena uz BestResLevel (natural "next level")
+                if (!HaveNextRes || CandidateHigh < NextResLevel)
+                {
+                    NextResLevel = CandidateHigh;
+                    NextResTouches = touches;
+                    HaveNextRes = true;
+                }
+            }
+        }
+    }
+
+    if (HaveSup)
+    {
+        for (int base = Index - LookbackBars; base <= Index; base++)
+        {
+            if (base < 0) continue;
+            float CandidateLow = sc.Low[base];
+            if (CandidateLow >= BestSupLevel) continue; // turi buti UZ jau rastos sienos (zemiau)
+
+            int touches = 0;
+            bool broken = false;
+            float tol = Tolerance * TickSize;
+            float breakBuf = WallBreakBufferTicks * TickSize;
+            for (int j = Index - LookbackBars; j <= Index; j++)
+            {
+                if (j < 0) continue;
+                if (sc.Low[j] >= CandidateLow - tol && sc.Low[j] <= CandidateLow + tol)
+                    touches++;
+                if (sc.Close[j] < CandidateLow - breakBuf)
+                    broken = true;
+            }
+            if (!broken && touches >= TouchCount)
+            {
+                if (!HaveNextSup || CandidateLow > NextSupLevel)
+                {
+                    NextSupLevel = CandidateLow;
+                    NextSupTouches = touches;
+                    HaveNextSup = true;
+                }
+            }
+        }
+    }
+
+    // ---------- TOUCH-FILTERED DELTA (opcija) ----------
+    // Vietoj to, kad naudotume paskutinius DeltaTailBars barus be atrankos, surenkame
+    // TIK tuos barus, kurie REALIAI PALIETE atitinkama siena (per WallTickTolerance).
+    // Tai tiksliau matuoja "kas vyko TIES siena", nes atmeta barus, kurie buvo toli nuo
+    // sienos ir nesusije su absorbcijos momentu. Nereikalauja jokiu papildomu duomenu -
+    // naudoja ta pati AskVolume/BidVolume, kuris jau naudojamas default metode.
+    auto ComputeTouchFilteredDelta = [&](bool isResistance, float wallLevel, float& outCurrentSum, float& outPrevSum)
+    {
+        outCurrentSum = 0.0f;
+        outPrevSum = 0.0f;
+        float tol = Tolerance * TickSize;
+        int foundCurrent = 0;
+        int foundPrev = 0;
+
+        int idx = Index;
+        for (; idx >= 0 && foundCurrent < DeltaTailBars; idx--)
+        {
+            float barPrice = isResistance ? sc.High[idx] : sc.Low[idx];
+            if (barPrice >= wallLevel - tol && barPrice <= wallLevel + tol)
+            {
+                outCurrentSum += (float)(sc.AskVolume[idx] - sc.BidVolume[idx]);
+                foundCurrent++;
+            }
+        }
+        // FIX: pirma paieska galejo nuskanuoti TOLI atgal (jei touch'ai reti), o antra
+        // paieska anksciau visada pradedavo nuo fiksuoto Index-DeltaTailBars - jei pirma
+        // paieska jau buvo pralenkusi si taska, tie patys barai patekdavo i ABI sumas
+        // (persidengimas). Dabar 'idx' kintamasis TĘSIA nuo tiksliai to taško, kur baigėsi
+        // pirma paieska (for-ciklo salygos tikrinimo metu 'idx' jau nurodo i kita,
+        // dar netikrinta bara arba -1, jei pasiekta grafiko pradzia) - jokio persidengimo.
+        for (; idx >= 0 && foundPrev < DeltaTailBars; idx--)
+        {
+            float barPrice = isResistance ? sc.High[idx] : sc.Low[idx];
+            if (barPrice >= wallLevel - tol && barPrice <= wallLevel + tol)
+            {
+                outPrevSum += (float)(sc.AskVolume[idx] - sc.BidVolume[idx]);
+                foundPrev++;
+            }
+        }
+    };
+
+    // ---------- 3) PATVIRTINIMAS: DELTA TAIL (default) ARBA TOUCH-FILTERED DELTA (opcija) ----------
+    bool DeltaConfirmsRes = false;
+    bool DeltaConfirmsSup = false;
+
+    if (UseTouchFilteredDelta)
+    {
+        if (HaveRes)
+        {
+            float touchSum, touchPrevSum;
+            ComputeTouchFilteredDelta(true, BestResLevel, touchSum, touchPrevSum);
+            if (touchPrevSum > 0 && touchSum > 0 && touchSum <= touchPrevSum * (1.0f - WeakenRatio))
+                DeltaConfirmsRes = true;
+        }
+        if (HaveSup)
+        {
+            float touchSum, touchPrevSum;
+            ComputeTouchFilteredDelta(false, BestSupLevel, touchSum, touchPrevSum);
+            if (touchPrevSum < 0 && touchSum < 0 && touchSum >= touchPrevSum * (1.0f - WeakenRatio))
+                DeltaConfirmsSup = true;
+        }
+    }
+    else
+    {
+        if (HaveRes)
+        {
+            // pirkimo delta silpsta artejant prie virsutines ribos
+            if (PrevDeltaTailSum > 0 && DeltaTailSum > 0 &&
+                DeltaTailSum <= PrevDeltaTailSum * (1.0f - WeakenRatio))
+            {
+                DeltaConfirmsRes = true;
+            }
+        }
+        if (HaveSup)
+        {
+            // pardavimo delta silpsta artejant prie apatines ribos
+            if (PrevDeltaTailSum < 0 && DeltaTailSum < 0 &&
+                DeltaTailSum >= PrevDeltaTailSum * (1.0f - WeakenRatio))
+            {
+                DeltaConfirmsSup = true;
+            }
+        }
+    }
+
+
+    Subgraph_DeltaTailConfirm[Index] = (DeltaConfirmsRes || DeltaConfirmsSup) ? 1.0f : 0.0f;
+
+    // ---------- 3b) WALL WEAKENING - ANKSTYVAS ISPEJIMAS (prieš full breakout) ----------
+    // PROBLEMA: iki siol siena laikoma "sveika" tol, kol Close faktiskai neuzdaro uz jos
+    // ribos (BreakoutConfirmBars kartu). Bet REALYBEJE siena dazniausiai PRADEDA silpti
+    // ANKSCIAU - wick'ai (High/Low) vis GILIAU prasibrauna uz sienos, nors Close dar
+    // formaliai "laiko". Jei tuo pat metu delta NEBERODO absorbcijos (t.y. pirkejai/pardavejai
+    // TOLIAU stiprus ta kryptimi), tai ankstyvas zenklas, kad siena greit bus pramusta.
+    //
+    // Metodas: lyginam MAKSIMALU prasibrovimo gyli (pierce depth) per PASKUTINIUS
+    // WallStrengthTrendBars barus su ANKSTESNIU tokio pat ilgio periodu. Jei naujausias
+    // gylis DIDESNIS uz ankstesni IR virsija minimalia riba (MaxPierceDepthTicks) IR
+    // delta NEabsorbuoja (DeltaConfirmsRes/Sup == false) - siena laikoma "silpstancia".
+    auto ComputeMaxPierceTicks = [&](bool isResistance, float wallLevel, int fromIdx, int toIdx) -> float
+    {
+        float maxPierce = 0.0f;
+        for (int idx = fromIdx; idx <= toIdx; idx++)
+        {
+            if (idx < 0 || idx > Index) continue;
+            float pierce = isResistance ? (sc.High[idx] - wallLevel) : (wallLevel - sc.Low[idx]);
+            if (pierce > maxPierce) maxPierce = pierce;
+        }
+        return maxPierce / TickSize;
+    };
+
+    bool WallWeakeningRes = false;
+    bool WallWeakeningSup = false;
+
+    if (WallStrengthTrendBars > 0)
+    {
+        if (HaveRes)
+        {
+            float recentTicks = ComputeMaxPierceTicks(true, BestResLevel, Index - WallStrengthTrendBars + 1, Index);
+            float olderTicks  = ComputeMaxPierceTicks(true, BestResLevel, Index - 2 * WallStrengthTrendBars + 1, Index - WallStrengthTrendBars);
+            WallWeakeningRes = (recentTicks > (float)MaxPierceDepthTicks) &&
+                (recentTicks > olderTicks + Tolerance) && !DeltaConfirmsRes;
+        }
+        if (HaveSup)
+        {
+            float recentTicks = ComputeMaxPierceTicks(false, BestSupLevel, Index - WallStrengthTrendBars + 1, Index);
+            float olderTicks  = ComputeMaxPierceTicks(false, BestSupLevel, Index - 2 * WallStrengthTrendBars + 1, Index - WallStrengthTrendBars);
+            WallWeakeningSup = (recentTicks > (float)MaxPierceDepthTicks) &&
+                (recentTicks > olderTicks + Tolerance) && !DeltaConfirmsSup;
+        }
+    }
+
+    Subgraph_WallWeakening[Index] = (WallWeakeningRes || WallWeakeningSup) ?
+        (WallWeakeningRes ? (sc.High[Index] + 5 * TickSize) : (sc.Low[Index] - 5 * TickSize)) : 0.0f;
+
+    if ((WallWeakeningRes || WallWeakeningSup) && Input_EnableAlerts.GetYesNo())
+        sc.SetAlert(1, "Wall Delta Tail: WALL WEAKENING - siena silpsta (wick giliau, delta nebeabsorbuoja)");
+
+    // Ankstyvas proaktyvus EXIT, jei jau esame pozicijoje ir MUSU siena silpsta -
+    // nelaukiam, kol Close formaliai uzdarys uz ribos (tai gali buti per velu / brangiau).
+    if (EnableEarlyWallWeakenExit)
+    {
+        if (p_InShort && WallWeakeningRes)
+        {
+            RegisterTradeResult((p_EntryPrice - ClosePrice) / TickSize);
+            LogClosedTradeToCSV("WallWeakening", "Short", (p_EntryPrice - ClosePrice) / TickSize);
+            Subgraph_WallBroken[Index] = sc.High[Index] + 3 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: ANKSTYVAS EXIT - resistance silpsta, neriskuojam pilno pramusimo");
+            p_InShort = 0;
+            p_StopLevel = 0.0f;
+            p_ScaleInCount = 0;
+            p_PartialExitDone = 0;
+            p_LastOrderWallLevel = 0.0f;
+            p_PositionConfirmed = 0;
+            p_InitialWallDepth = 0.0f;
+            p_ExtendedTargetActive = 0;
+            if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+        }
+        if (p_InLong && WallWeakeningSup)
+        {
+            RegisterTradeResult((ClosePrice - p_EntryPrice) / TickSize);
+            LogClosedTradeToCSV("WallWeakening", "Long", (ClosePrice - p_EntryPrice) / TickSize);
+            Subgraph_WallBroken[Index] = sc.Low[Index] - 3 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: ANKSTYVAS EXIT - support silpsta, neriskuojam pilno pramusimo");
+            p_InLong = 0;
+            p_StopLevel = 0.0f;
+            p_ScaleInCount = 0;
+            p_PartialExitDone = 0;
+            p_LastOrderWallLevel = 0.0f;
+            p_PositionConfirmed = 0;
+            p_InitialWallDepth = 0.0f;
+            p_ExtendedTargetActive = 0;
+            if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+        }
+    }
+
+    // ---------- 3c) STAGNATION / TIME-AT-WALL EXIT ----------
+    // Sveika siena GREITAI atstumia kaina. Jei kaina "prilimpa" ir per daug baru is eiles
+    // stovi arti sienos (bet nei pramusa, nei atsitraukia), tai zenklas, kad limitinis tūris
+    // issenka ir siena netrukus bus pralauzta - geriau uzdaryti ANKSTI, nei laukti.
+    // Skaitikliai veikia TIK kol esame atitinkamoje pozicijoje (kad neuztrukdytu naujo entry).
+    if (HaveRes && p_InShort)
+    {
+        float DistToResTicks = fabs(ClosePrice - BestResLevel) / TickSize;
+        if (DistToResTicks <= (float)StagnationToleranceTicks)
+            p_StagnationBarsRes++;
+        else
+            p_StagnationBarsRes = 0;
+    }
+    else
+        p_StagnationBarsRes = 0;
+
+    if (HaveSup && p_InLong)
+    {
+        float DistToSupTicks = fabs(ClosePrice - BestSupLevel) / TickSize;
+        if (DistToSupTicks <= (float)StagnationToleranceTicks)
+            p_StagnationBarsSup++;
+        else
+            p_StagnationBarsSup = 0;
+    }
+    else
+        p_StagnationBarsSup = 0;
+
+    if (EnableStagnationExit && p_InShort && p_StagnationBarsRes >= StagnationBars)
+    {
+        RegisterTradeResult((p_EntryPrice - ClosePrice) / TickSize);
+        LogClosedTradeToCSV("Stagnation", "Short", (p_EntryPrice - ClosePrice) / TickSize);
+        if (Input_EnableAlerts.GetYesNo())
+            sc.SetAlert(1, "Wall Delta Tail: STAGNATION EXIT - kaina per ilgai stovi prie resistance");
+        p_InShort = 0;
+        p_StopLevel = 0.0f;
+        p_ScaleInCount = 0;
+        p_PartialExitDone = 0;
+        p_LastOrderWallLevel = 0.0f;
+        p_PositionConfirmed = 0;
+        p_InitialWallDepth = 0.0f;
+        p_ExtendedTargetActive = 0;
+        p_StagnationBarsRes = 0;
+        if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+    }
+    if (EnableStagnationExit && p_InLong && p_StagnationBarsSup >= StagnationBars)
+    {
+        RegisterTradeResult((ClosePrice - p_EntryPrice) / TickSize);
+        LogClosedTradeToCSV("Stagnation", "Long", (ClosePrice - p_EntryPrice) / TickSize);
+        if (Input_EnableAlerts.GetYesNo())
+            sc.SetAlert(1, "Wall Delta Tail: STAGNATION EXIT - kaina per ilgai stovi prie support");
+        p_InLong = 0;
+        p_StopLevel = 0.0f;
+        p_ScaleInCount = 0;
+        p_PartialExitDone = 0;
+        p_LastOrderWallLevel = 0.0f;
+        p_PositionConfirmed = 0;
+        p_InitialWallDepth = 0.0f;
+        p_ExtendedTargetActive = 0;
+        p_StagnationBarsSup = 0;
+        if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+    }
+
+    // ---------- 3d) DELTA SPIKE / FLIP EXIT ----------
+    // Jei VIENAME bare ivyksta neproporcingai didelis agresyvus pirkimo/pardavimo suolis
+    // PRIES musu poziciją (t.y. limitinis order'as prie sienos ka tik "sugerė" stambu
+    // agresyvu srauta), tai stipriausias ir GREICIAUSIAS zenklas, kad siena tuoj lūš -
+    // nelaukiam jokio kito patvirtinimo, iseinam is karto.
+    {
+        float CurrentBarDelta = (float)(sc.AskVolume[Index] - sc.BidVolume[Index]);
+        float SumAbsDelta = 0.0f;
+        int CountAbsDelta = 0;
+        for (int idx = Index - DeltaSpikeLookbackBars; idx < Index; idx++)
+        {
+            if (idx < 0) continue;
+            SumAbsDelta += fabs((float)(sc.AskVolume[idx] - sc.BidVolume[idx]));
+            CountAbsDelta++;
+        }
+        float AvgAbsDeltaRecent = (CountAbsDelta > 0) ? (SumAbsDelta / CountAbsDelta) : 0.0f;
+
+        bool DeltaSpikeShort = EnableDeltaSpikeExit && p_InShort && AvgAbsDeltaRecent > 0.0f &&
+            CurrentBarDelta > 0 && CurrentBarDelta > AvgAbsDeltaRecent * DeltaSpikeMultiple;
+        bool DeltaSpikeLong = EnableDeltaSpikeExit && p_InLong && AvgAbsDeltaRecent > 0.0f &&
+            CurrentBarDelta < 0 && fabs(CurrentBarDelta) > AvgAbsDeltaRecent * DeltaSpikeMultiple;
+
+        if (DeltaSpikeShort)
+        {
+            RegisterTradeResult((p_EntryPrice - ClosePrice) / TickSize);
+            LogClosedTradeToCSV("DeltaSpike", "Short", (p_EntryPrice - ClosePrice) / TickSize);
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: DELTA SPIKE EXIT - staigus agresyvus pirkimas pries short");
+            p_InShort = 0;
+            p_StopLevel = 0.0f;
+            p_ScaleInCount = 0;
+            p_PartialExitDone = 0;
+            p_LastOrderWallLevel = 0.0f;
+            p_PositionConfirmed = 0;
+            p_InitialWallDepth = 0.0f;
+            p_ExtendedTargetActive = 0;
+            p_StagnationBarsRes = 0;
+            if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+        }
+        if (DeltaSpikeLong)
+        {
+            RegisterTradeResult((ClosePrice - p_EntryPrice) / TickSize);
+            LogClosedTradeToCSV("DeltaSpike", "Long", (ClosePrice - p_EntryPrice) / TickSize);
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: DELTA SPIKE EXIT - staigus agresyvus pardavimas pries long");
+            p_InLong = 0;
+            p_StopLevel = 0.0f;
+            p_ScaleInCount = 0;
+            p_PartialExitDone = 0;
+            p_LastOrderWallLevel = 0.0f;
+            p_PositionConfirmed = 0;
+            p_InitialWallDepth = 0.0f;
+            p_ExtendedTargetActive = 0;
+            p_StagnationBarsSup = 0;
+            if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+        }
+    }
+
+    // ---------- 3e) DOM / L2 DEPTH DECAY EXIT ----------
+    // REIKALAUJA Denali Exchange Data su Level 2 (Market Depth) - veikia TIK REAL-TIME/LIVE.
+    // PASTABA: ACSIL neturi tiesiogines "GetMarketDepthAtPrice" funkcijos - reikia skenuoti
+    // DOM lygius nuo geriausios kainos (Level 0) per sc.GetAskMarketDepthEntryAtLevel /
+    // sc.GetBidMarketDepthEntryAtLevel, kol randame lygi, kurio kaina sutampa su musu siena.
+    // Historiniame Replay'uje DOM knyga nerekonstruojama, tad lygiai bus tusti (Quantity==0),
+    // atitinkamas lygis niekada nerandamas, o blokas tiesiog nieko nedaro (saugus no-op).
+    // Idėja: fiksuojam pradinį rastą tūrį pačiu momentu, kai jį pastebim, ir jei jis vėliau
+    // issenka (panaikinami/suvalgomi order'ai) daugiau nei DOMDepthDecayPercent% -
+    // tai reiskia siena realiai jau "tuscia" nors kaina dar formaliai jos nepramusė.
+    if (EnableDOMDepthExit && Index == sc.ArraySize - 1)
+    {
+        const int MaxDOMLevelsToScan = 30;
+
+        if (p_InShort && HaveRes)
+        {
+            float FoundQty = -1.0f;
+            for (int Lvl = 0; Lvl < MaxDOMLevelsToScan; Lvl++)
+            {
+                s_MarketDepthEntry DepthEntry = {}; // nulinimas kiekviena iteracija - apsauga nuo atsitiktiniu steko reiksmiu
+                sc.GetAskMarketDepthEntryAtLevel(DepthEntry, Lvl);
+                if (DepthEntry.Quantity <= 0) break; // pasiekta DOM knygos pabaiga
+                if (fabs(DepthEntry.Price - BestResLevel) < TickSize * 0.5f)
+                {
+                    FoundQty = (float)DepthEntry.Quantity;
+                    break;
+                }
+            }
+
+            if (FoundQty > 0.0f)
+            {
+                if (p_InitialWallDepth <= 0.0f)
+                {
+                    p_InitialWallDepth = FoundQty;
+                }
+                else
+                {
+                    float DecayPct = 100.0f * (p_InitialWallDepth - FoundQty) / p_InitialWallDepth;
+                    if (DecayPct >= (float)DOMDepthDecayPercent)
+                    {
+                        RegisterTradeResult((p_EntryPrice - ClosePrice) / TickSize);
+                        LogClosedTradeToCSV("DOMDepthDecay", "Short", (p_EntryPrice - ClosePrice) / TickSize);
+                        if (Input_EnableAlerts.GetYesNo())
+                            sc.SetAlert(1, "Wall Delta Tail: DOM DEPTH EXIT - limitinis tūris prie resistance issekes");
+                        p_InShort = 0;
+                        p_StopLevel = 0.0f;
+                        p_ScaleInCount = 0;
+                        p_PartialExitDone = 0;
+                        p_LastOrderWallLevel = 0.0f;
+                        p_PositionConfirmed = 0;
+                        p_InitialWallDepth = 0.0f;
+                        p_ExtendedTargetActive = 0;
+                        p_StagnationBarsRes = 0;
+                        if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+                    }
+                }
+            }
+        }
+        if (p_InLong && HaveSup)
+        {
+            float FoundQty = -1.0f;
+            for (int Lvl = 0; Lvl < MaxDOMLevelsToScan; Lvl++)
+            {
+                s_MarketDepthEntry DepthEntry = {}; // nulinimas kiekviena iteracija - apsauga nuo atsitiktiniu steko reiksmiu
+                sc.GetBidMarketDepthEntryAtLevel(DepthEntry, Lvl);
+                if (DepthEntry.Quantity <= 0) break; // pasiekta DOM knygos pabaiga
+                if (fabs(DepthEntry.Price - BestSupLevel) < TickSize * 0.5f)
+                {
+                    FoundQty = (float)DepthEntry.Quantity;
+                    break;
+                }
+            }
+
+            if (FoundQty > 0.0f)
+            {
+                if (p_InitialWallDepth <= 0.0f)
+                {
+                    p_InitialWallDepth = FoundQty;
+                }
+                else
+                {
+                    float DecayPct = 100.0f * (p_InitialWallDepth - FoundQty) / p_InitialWallDepth;
+                    if (DecayPct >= (float)DOMDepthDecayPercent)
+                    {
+                        RegisterTradeResult((ClosePrice - p_EntryPrice) / TickSize);
+                        LogClosedTradeToCSV("DOMDepthDecay", "Long", (ClosePrice - p_EntryPrice) / TickSize);
+                        if (Input_EnableAlerts.GetYesNo())
+                            sc.SetAlert(1, "Wall Delta Tail: DOM DEPTH EXIT - limitinis tūris prie support issekes");
+                        p_InLong = 0;
+                        p_StopLevel = 0.0f;
+                        p_ScaleInCount = 0;
+                        p_PartialExitDone = 0;
+                        p_LastOrderWallLevel = 0.0f;
+                        p_PositionConfirmed = 0;
+                        p_InitialWallDepth = 0.0f;
+                        p_ExtendedTargetActive = 0;
+                        p_StagnationBarsSup = 0;
+                        if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---------- 4) ENTRY ZONOS (nepriklausomai prie kiekvienos ribos) ----------
+    if (HaveRes)
+    {
+        float DistanceToResTicks = fabs(ClosePrice - BestResLevel) / TickSize;
+        // Jei zinoma priesinga (support) siena, reikalaujam pakankamo range plocio -
+        // kitaip target per arti ir TP suveiks beveik is karto su menku pelnu.
+        bool RangeWideEnough = (!HaveSup) ||
+            (fabs(BestResLevel - BestSupLevel) / TickSize >= MinRangeWidthTicks);
+
+        if (DeltaConfirmsRes && DistanceToResTicks <= EntryZoneTicks && RangeWideEnough && !WallWeakeningRes)
+        {
+            float EntryPrice = BestResLevel - EntryOffsetTicks * TickSize; // Sell limit
+            Subgraph_EntryShort[Index] = sc.High[Index] + 2 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: Entry Short prie virsutines ribos");
+
+            if (!p_InLong && !p_InShort)
+            {
+                p_InShort = 1;
+                p_EntryPrice = EntryPrice;
+                p_StopLevel = EntryPrice + StopTicks * TickSize;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                p_WallTouchesUsed = BestResTouches;
+                p_EntryBarIndex = Index;
+            }
+
+            // --- Realus order'u siuntimas (jei AutoTradingActive): DU order'ai ---
+            // PASTABA: nebetikrinam !p_InLong && !p_InShort cia pakartotinai, nes p_InShort
+            // jau nustatytas i 1 aukstesniame bloke sioje paciope vykdymo eiluke - pakartotinas
+            // tikrinimas cia visada butu klaidingas ir amzinai blokuotu order'o siuntima
+            // (tai buvo tikroji priezastis, kodel order'ai niekada nebuvo siunciami).
+            bool WallLevelChanged = (p_LastOrderWallLevel == 0.0f) ||
+                (fabs(BestResLevel - p_LastOrderWallLevel) > Tolerance * TickSize);
+
+            // APSAUGA NUO NEVALDOMO POZICIJOS DIDINIMO:
+            // jei broker'is JAU PATVIRTINO uzpildyma (p_PositionConfirmed == 1), nebesiunciam
+            // naujos kopeciu partijos. Be sios salygos, pasikeitus sienos lygiui kitame bare,
+            // sistema atsauktu senus order'ius ir issiustu 3 NAUJUS - o jei jie uzsipildytu,
+            // pozicija augtu nevaldomai (2x, 3x...). Kopecios leidziamos TIK kol dar laukiama
+            // pirmo realaus uzpildymo.
+            if (AutoTradingActive && Index != p_LastOrderSentBarIndex && WallLevelChanged
+                && !p_PositionConfirmed)
+            {
+                sc.CancelAllOrders();
+
+                // ---- TANKIOS KOPECIOS: N limit order'iu, kas LadderTickSpacing tick'u ----
+                // Kiekvienas sekantis order'is statomas 1 tick'u (arba LadderTickSpacing)
+                // TOLIAU nuo rinkos nepalankia kryptimi - SHORT atveju AUKSCIAU, nes tik
+                // kylanti kaina juos uzpildys. Taip pozicija kaupiasi laipsniskai, o
+                // vidutine ieities kaina gerėja, jei kaina eina giliau i sweep zona.
+                // Bendras kontraktu kiekis NIEKADA nevirsija LadderMaxContracts.
+                int result1 = -999; int LadderSent = 0;
+                if (EnableTickLadder)
+                {
+                    int MaxOrders = LadderOrderCount;
+                    if (MaxOrders * OrderQuantity > LadderMaxContracts)
+                        MaxOrders = LadderMaxContracts / OrderQuantity;
+                    if (MaxOrders < 1) MaxOrders = 1;
+
+                    for (int L = 0; L < MaxOrders; L++)
+                    {
+                        s_SCNewOrder LadderOrder;
+                        LadderOrder.OrderQuantity = OrderQuantity;
+                        LadderOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                        LadderOrder.Price1 = EntryPrice + (L * LadderTickSpacing * TickSize);
+                        int r = sc.SellEntry(LadderOrder);
+                        if (L == 0) result1 = r;
+                        if (r > 0) LadderSent++;
+                    }
+                }
+                else
+                {
+                    s_SCNewOrder NewOrder1;
+                    NewOrder1.OrderQuantity = OrderQuantity;
+                    NewOrder1.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder1.Price1 = EntryPrice;
+                    result1 = sc.SellEntry(NewOrder1);
+
+                    float EntryPrice2 = BestResLevel - SecondEntryOffsetTicks * TickSize;
+                    s_SCNewOrder NewOrder2;
+                    NewOrder2.OrderQuantity = OrderQuantity;
+                    NewOrder2.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder2.Price1 = EntryPrice2;
+                    sc.SellEntry(NewOrder2);
+                }
+
+                // ---- LYGIS 3: "Sweep" order'as UZ sienos (auksciau nei BestResLevel) ----
+                // SKIRTINGAI nuo order1/order2 (kurie stovi PRIES siena, saugesnej pusej),
+                // sitas order'as spekuliuoja BUTENT ant "liquidity sweep" scenarijaus:
+                // kaina trumpam pramusa resistance (surenka stop'us virs jo), o tada
+                // atsoka atgal zemyn. Gylis skaiciuojamas kaip Range bar'o dalis, kad
+                // automatiskai prisitaikytu prie einamo volatilumo.
+                int result3 = -999;
+                if (EnableLevel3SweepEntry)
+                {
+                    float SweepDepth = AvgRangeBarSizeTicks * Level3RangeMultiple * TickSize;
+                    float EntryPrice3 = BestResLevel + SweepDepth;
+                    s_SCNewOrder NewOrder3;
+                    NewOrder3.OrderQuantity = OrderQuantity;
+                    NewOrder3.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder3.Price1 = EntryPrice3;
+                    result3 = sc.SellEntry(NewOrder3);
+                }
+
+                SCString OrderDebugMsg;
+                OrderDebugMsg.Format("ORDER SIUSTAS Short: rez1=%d | kopeciu order'iu=%d | sweep=%d",
+                    result1, LadderSent, result3);
+                sc.AddMessageToLog(OrderDebugMsg, 0);
+
+                p_LastOrderSentBarIndex = Index;
+                p_LastOrderWallLevel = BestResLevel;
+            }
+        }
+    }
+
+    if (HaveSup)
+    {
+        float DistanceToSupTicks = fabs(ClosePrice - BestSupLevel) / TickSize;
+        bool RangeWideEnough = (!HaveRes) ||
+            (fabs(BestResLevel - BestSupLevel) / TickSize >= MinRangeWidthTicks);
+
+        if (DeltaConfirmsSup && DistanceToSupTicks <= EntryZoneTicks && RangeWideEnough && !WallWeakeningSup)
+        {
+            float EntryPrice = BestSupLevel + EntryOffsetTicks * TickSize; // Buy limit
+            Subgraph_EntryLong[Index] = sc.Low[Index] - 2 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: Entry Long prie apatines ribos");
+
+            if (!p_InLong && !p_InShort)
+            {
+                p_InLong = 1;
+                p_EntryPrice = EntryPrice;
+                p_StopLevel = EntryPrice - StopTicks * TickSize;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                p_WallTouchesUsed = BestSupTouches;
+                p_EntryBarIndex = Index;
+            }
+
+            // --- Realus order'u siuntimas (jei AutoTradingActive): DU order'ai ---
+            // PASTABA: nebetikrinam !p_InLong && !p_InShort cia pakartotinai, nes tai jau
+            // patikrinta aukstesniame "if" bloke, kuris JAU nustate p_InLong=1 sia pacia
+            // vykdymo eiluke - pakartotinis tikrinimas cia visada butu klaidingas ir
+            // BLOKUOTU order'o siuntima per amzius (tai ir buvo ankstesne klaida).
+            bool WallLevelChangedLong = (p_LastOrderWallLevel == 0.0f) ||
+                (fabs(BestSupLevel - p_LastOrderWallLevel) > Tolerance * TickSize);
+
+            // APSAUGA NUO NEVALDOMO POZICIJOS DIDINIMO (zr. paaiskinima Short puseje)
+            if (AutoTradingActive && Index != p_LastOrderSentBarIndex && WallLevelChangedLong
+                && !p_PositionConfirmed)
+            {
+                sc.CancelAllOrders();
+
+                // ---- TANKIOS KOPECIOS (LONG): kiekvienas sekantis order'is ZEMIAU ----
+                // LONG atveju nepalanki kryptis yra ZEMYN, tad kiekvienas sekantis limit
+                // statomas 1 tick'u zemiau - jie uzsipildys tik kainai krentant giliau.
+                int result1 = -999; int LadderSent = 0;
+                if (EnableTickLadder)
+                {
+                    int MaxOrders = LadderOrderCount;
+                    if (MaxOrders * OrderQuantity > LadderMaxContracts)
+                        MaxOrders = LadderMaxContracts / OrderQuantity;
+                    if (MaxOrders < 1) MaxOrders = 1;
+
+                    for (int L = 0; L < MaxOrders; L++)
+                    {
+                        s_SCNewOrder LadderOrder;
+                        LadderOrder.OrderQuantity = OrderQuantity;
+                        LadderOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                        LadderOrder.Price1 = EntryPrice - (L * LadderTickSpacing * TickSize);
+                        int r = sc.BuyEntry(LadderOrder);
+                        if (L == 0) result1 = r;
+                        if (r > 0) LadderSent++;
+                    }
+                }
+                else
+                {
+                    s_SCNewOrder NewOrder1;
+                    NewOrder1.OrderQuantity = OrderQuantity;
+                    NewOrder1.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder1.Price1 = EntryPrice;
+                    result1 = sc.BuyEntry(NewOrder1);
+
+                    float EntryPrice2 = BestSupLevel + SecondEntryOffsetTicks * TickSize;
+                    s_SCNewOrder NewOrder2;
+                    NewOrder2.OrderQuantity = OrderQuantity;
+                    NewOrder2.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder2.Price1 = EntryPrice2;
+                    sc.BuyEntry(NewOrder2);
+                }
+
+                // ---- LYGIS 3: "Sweep" order'as UZ sienos (zemiau nei BestSupLevel) ----
+                int result3 = -999;
+                if (EnableLevel3SweepEntry)
+                {
+                    float SweepDepth = AvgRangeBarSizeTicks * Level3RangeMultiple * TickSize;
+                    float EntryPrice3 = BestSupLevel - SweepDepth;
+                    s_SCNewOrder NewOrder3;
+                    NewOrder3.OrderQuantity = OrderQuantity;
+                    NewOrder3.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder3.Price1 = EntryPrice3;
+                    result3 = sc.BuyEntry(NewOrder3);
+                }
+
+                SCString OrderDebugMsg;
+                OrderDebugMsg.Format("ORDER SIUSTAS Long: rez1=%d | kopeciu order'iu=%d | sweep=%d",
+                    result1, LadderSent, result3);
+                sc.AddMessageToLog(OrderDebugMsg, 0);
+
+                p_LastOrderSentBarIndex = Index;
+                p_LastOrderWallLevel = BestSupLevel;
+            }
+        }
+    }
+
+    // ---------- 5) RIBOS PRAMUSIMAS / EXIT ARBA SCALE-IN (tikrinam abi ribas nepriklausomai) ----------
+    // PASTABA: virsutines (resistance) sienos pramusimas invaliduoja SHORT poziciją
+    // (short buvo atidarytas TIKINTIS, kad resistance laikys). Apatines (support) sienos
+    // pramusimas invaliduoja LONG poziciją. Kiekvienu atveju pirma tikrinam, ar galima
+    // SCALE-IN (papildyti) prie naujos, STIPRESNES sienos ta pacia kryptimi, o tik jei ne -
+    // uzdarome pilnai.
+
+    // --- Virsutine riba (resistance) pramusta virsun -> SHORT invaliduotas ---
+    if (HaveRes)
+    {
+        // SAUGUMO PATAISA: skaiciuojam PRAMUSIMA tik pagal barus PO entry (idx > p_EntryBarIndex).
+        // Jei siena realiai dingsta/pramusama net ir 1-2 barus po entry, iseinam NEDELSIANT -
+        // jokio dirbtinio laiko blokavimo. Jei baru po entry dar nera pakankamai
+        // (BreakoutConfirmBars), tiesiog dar negalima PATVIRTINTI pramusimo - tai natūralu,
+        // o ne apsauga "per prievarta".
+        bool AllClosedAboveRes = true;
+        for (int i = 0; i < BreakoutConfirmBars; i++)
+        {
+            int idx = Index - i;
+            if (idx < 0) { AllClosedAboveRes = false; break; }
+            if (idx <= p_EntryBarIndex) { AllClosedAboveRes = false; break; } // baras dar iki/lygus entry - neskaitom
+            if (sc.Close[idx] <= BestResLevel) { AllClosedAboveRes = false; break; }
+        }
+        bool DeltaGrowingUp = (DeltaTailSum > PrevDeltaTailSum && DeltaTailSum > 0);
+
+        if (AllClosedAboveRes && DeltaGrowingUp && p_InShort)
+        {
+            Subgraph_WallBroken[Index] = sc.High[Index] + 3 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: Virsutine riba PRAMUSTA (short invaliduotas)");
+
+            // --- SCALE-IN patikra: ar yra NAUJA, STIPRESNE resistance siena netoli kainos? ---
+            bool CanScaleIn = (p_ScaleInCount < MaxScaleIns) && HaveRes &&
+                (BestResTouches > p_WallTouchesUsed) &&
+                (fabs(ClosePrice - BestResLevel) / TickSize <= EntryZoneTicks) &&
+                DeltaConfirmsRes;
+
+            if (CanScaleIn)
+            {
+                p_ScaleInCount = p_ScaleInCount + 1;
+                p_EntryBarIndex = Index;
+                p_WallTouchesUsed = BestResTouches;
+                float NewEntryPrice = BestResLevel - EntryOffsetTicks * TickSize;
+                p_EntryPrice = NewEntryPrice;
+                p_StopLevel = NewEntryPrice + StopTicks * TickSize;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: SCALE-IN Short prie stipresnes resistance");
+                if (AutoTradingActive && Index != p_LastOrderSentBarIndex)
+                {
+                    s_SCNewOrder NewOrder;
+                    NewOrder.OrderQuantity = OrderQuantity;
+                    NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder.Price1 = NewEntryPrice;
+                    sc.SellEntry(NewOrder);
+                    p_LastOrderSentBarIndex = Index;
+                }
+            }
+            else
+            {
+                RegisterTradeResult((p_EntryPrice - ClosePrice) / TickSize);
+                LogClosedTradeToCSV("WallBroken", "Short", (p_EntryPrice - ClosePrice) / TickSize);
+                p_InShort = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+
+    // --- Apatine riba (support) pramusta zemyn -> LONG invaliduotas ---
+    if (HaveSup)
+    {
+        bool AllClosedBelowSup = true;
+        for (int i = 0; i < BreakoutConfirmBars; i++)
+        {
+            int idx = Index - i;
+            if (idx < 0) { AllClosedBelowSup = false; break; }
+            if (idx <= p_EntryBarIndex) { AllClosedBelowSup = false; break; } // baras dar iki/lygus entry - neskaitom
+            if (sc.Close[idx] >= BestSupLevel) { AllClosedBelowSup = false; break; }
+        }
+        bool DeltaGrowingDown = (DeltaTailSum < PrevDeltaTailSum && DeltaTailSum < 0);
+
+        if (AllClosedBelowSup && DeltaGrowingDown && p_InLong)
+        {
+            Subgraph_WallBroken[Index] = sc.Low[Index] - 3 * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: Apatine riba PRAMUSTA (long invaliduotas)");
+
+            // --- SCALE-IN patikra: ar yra NAUJA, STIPRESNE support siena netoli kainos? ---
+            bool CanScaleIn = (p_ScaleInCount < MaxScaleIns) && HaveSup &&
+                (BestSupTouches > p_WallTouchesUsed) &&
+                (fabs(ClosePrice - BestSupLevel) / TickSize <= EntryZoneTicks) &&
+                DeltaConfirmsSup;
+
+            if (CanScaleIn)
+            {
+                p_ScaleInCount = p_ScaleInCount + 1;
+                p_EntryBarIndex = Index;
+                p_WallTouchesUsed = BestSupTouches;
+                float NewEntryPrice = BestSupLevel + EntryOffsetTicks * TickSize;
+                p_EntryPrice = NewEntryPrice;
+                p_StopLevel = NewEntryPrice - StopTicks * TickSize;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: SCALE-IN Long prie stipresnes support");
+                if (AutoTradingActive && Index != p_LastOrderSentBarIndex)
+                {
+                    s_SCNewOrder NewOrder;
+                    NewOrder.OrderQuantity = OrderQuantity;
+                    NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder.Price1 = NewEntryPrice;
+                    sc.BuyEntry(NewOrder);
+                    p_LastOrderSentBarIndex = Index;
+                }
+            }
+            else
+            {
+                RegisterTradeResult((ClosePrice - p_EntryPrice) / TickSize);
+                LogClosedTradeToCSV("WallBroken", "Long", (ClosePrice - p_EntryPrice) / TickSize);
+                p_InLong = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+
+    // ---------- 5b) TAKE PROFIT - PILNA/DALINE FIKSACIJA ARBA TARGET EXTENSION ----------
+    // Nepriklauso nuo to, ar limit uzsipilde ar ne - jei kaina PRIARTEJA prie priesingos
+    // (target) sienos, tikrinama:
+    //   1) Ar yra SEKANTI, tolimesne siena TA PACIA kryptimi (jau surasta anksciau)?
+    //   2) Ar delta VIS DAR auga (momentum tesiasi), o NE silpsta?
+    // Jei ABI salygos TAIP ir target dar nera issipletes (max 1 kartas, saugumo delei) ->
+    // TAIKINYS PERKELIAMAS i sekancia siena, EXIT SIAME bare NEVYKSTA.
+    // Kitu atveju - normalus TP (su daline/pilna fiksacija, kaip anksciau).
+    // PASTABA: Trailing Stop toliau veikia NEPRIKLAUSOMAI - jei kaina apsisuka, trailing
+    // vis tiek gali suzaboti isejima greiciau, nei ateitu iki extended taikinio.
+    float EffectiveResTarget = (p_ExtendedTargetActive && p_InLong) ? p_ExtendedTargetPrice : BestResLevel;
+    float EffectiveSupTarget = (p_ExtendedTargetActive && p_InShort) ? p_ExtendedTargetPrice : BestSupLevel;
+
+    if (p_InLong && HaveRes && sc.High[Index] >= EffectiveResTarget - TakeProfitOffsetTicks * TickSize)
+    {
+        bool DeltaStillGrowing = (DeltaTailSum > PrevDeltaTailSum && DeltaTailSum > 0);
+
+        if (!p_ExtendedTargetActive && HaveNextRes && DeltaStillGrowing)
+        {
+            // TAIKINIO ISPLETIMAS - momentum tesiasi, dar nefiksuojame
+            p_ExtendedTargetActive = 1;
+            p_ExtendedTargetPrice = NextResLevel;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: TARGET EXTENDED - momentum tesiasi, taikinys perkeltas toliau");
+        }
+        else
+        {
+            Subgraph_TakeProfit[Index] = sc.High[Index] + 3 * TickSize;
+
+            bool DidPartial = false;
+            if (AutoTradingActive && Index == sc.ArraySize - 1)
+            {
+                s_SCPositionData PositionData;
+                sc.GetTradePosition(PositionData);
+                int RealQty = PositionData.PositionQuantity;
+
+                if (RealQty > OrderQuantity && !p_PartialExitDone)
+                {
+                    s_SCNewOrder ExitOrder;
+                    ExitOrder.OrderQuantity = OrderQuantity;
+                    ExitOrder.OrderType = SCT_ORDERTYPE_MARKET;
+                    sc.SellExit(ExitOrder);
+                    p_PartialExitDone = 1;
+                    DidPartial = true;
+                    if (Input_EnableAlerts.GetYesNo())
+                        sc.SetAlert(1, "Wall Delta Tail: DALINE FIKSACIJA (puse) prie virsutines sienos");
+                }
+            }
+
+            if (!DidPartial)
+            {
+                RegisterTradeResult((sc.High[Index] - p_EntryPrice) / TickSize);
+                LogClosedTradeToCSV("TakeProfit", "Long", (sc.High[Index] - p_EntryPrice) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: TAKE PROFIT - priartejo prie virsutines sienos");
+                p_InLong = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+    else if (p_InShort && HaveSup && sc.Low[Index] <= EffectiveSupTarget + TakeProfitOffsetTicks * TickSize)
+    {
+        bool DeltaStillFalling = (DeltaTailSum < PrevDeltaTailSum && DeltaTailSum < 0);
+
+        if (!p_ExtendedTargetActive && HaveNextSup && DeltaStillFalling)
+        {
+            p_ExtendedTargetActive = 1;
+            p_ExtendedTargetPrice = NextSupLevel;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: TARGET EXTENDED - momentum tesiasi, taikinys perkeltas toliau");
+        }
+        else
+        {
+            Subgraph_TakeProfit[Index] = sc.Low[Index] - 3 * TickSize;
+
+            bool DidPartial = false;
+            if (AutoTradingActive && Index == sc.ArraySize - 1)
+            {
+                s_SCPositionData PositionData;
+                sc.GetTradePosition(PositionData);
+                int RealQty = -PositionData.PositionQuantity; // short kiekis kaip teigiamas skaicius
+
+                if (RealQty > OrderQuantity && !p_PartialExitDone)
+                {
+                    s_SCNewOrder ExitOrder;
+                    ExitOrder.OrderQuantity = OrderQuantity;
+                    ExitOrder.OrderType = SCT_ORDERTYPE_MARKET;
+                    sc.BuyExit(ExitOrder);
+                    p_PartialExitDone = 1;
+                    DidPartial = true;
+                    if (Input_EnableAlerts.GetYesNo())
+                        sc.SetAlert(1, "Wall Delta Tail: DALINE FIKSACIJA (puse) prie apatines sienos");
+                }
+            }
+
+            if (!DidPartial)
+            {
+                RegisterTradeResult((p_EntryPrice - sc.Low[Index]) / TickSize);
+                LogClosedTradeToCSV("TakeProfit", "Short", (p_EntryPrice - sc.Low[Index]) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: TAKE PROFIT - priartejo prie apatines sienos");
+                p_InShort = 0;
+                p_StopLevel = 0.0f;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+
+
+    // ---------- 6) TRAILING STOP (su scale-in galimybe, kai stop pasiekiamas) ----------
+    // Kai pozicija atidaryta (p_InLong arba p_InShort), stop laikomas StopTicks atstumu
+    // nuo geriausios pasiektos kainos ir traukiamas paskui kaina TrailingStepTicks
+    // zingsniais (kad nesitrauktu kas tick'a, o "skokais").
+    if (UseTrailingStop && p_InLong)
+    {
+        float FavorablePrice = sc.High[Index]; // geriausia kaina long pozicijai
+        float CandidateStop = FavorablePrice - StopTicks * TickSize;
+
+        // TRAILING AKTYVACIJA: stop netraukiamas, kol kaina nenuejo bent
+        // TrailingActivationTicks palankia kryptimi nuo entry. Iki tol stop lieka
+        // fiksuotas prie pradinio (Entry - StopTicks) lygio.
+        bool TrailingActive = (FavorablePrice - p_EntryPrice) / TickSize >= TrailingActivationTicksDynamic;
+
+        // stop juda tik i virsu (niekada atgal zemyn) ir tik pilnu zingsniu,
+        // ir tik jei trailing jau aktyvuotas
+        if (TrailingActive && CandidateStop >= p_StopLevel + TrailingStepTicks * TickSize)
+            p_StopLevel = CandidateStop;
+
+        Subgraph_StopLevel[Index] = p_StopLevel;
+
+        // APSAUGA NUO FANTOMINIU EXIT'U: jei p_StopLevel del bet kokios priezasties
+        // butu <= 0, salyga "Low <= StopLevel" NIEKADA nebutu true (kaina visada > 0),
+        // bet SHORT puse analogiska salyga "High >= StopLevel" BUTU VISADA true, kas
+        // sukeltu fantomini exit su absurdiskai dideliu PnL (nes skaiciuojama nuo 0).
+        // Realiuose duomenyse tai pasireiske kaip +100000+ tick'u "laimejimai" su
+        // MAE=MFE=BarsHeld=0. Si busena NIEKADA neturetu atsirasti normaliu keliu,
+        // bet apsauga vis tiek pridedama del saugumo - vietoj fantominio exit'o,
+        // tyliai atstatom stop'a i sveika lygi.
+        if (p_StopLevel <= 0.0f)
+        {
+            p_StopLevel = p_EntryPrice - StopTicks * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: PERSPEJIMAS - aptikta nevalidi StopLevel=0 busena (Long), automatiskai atstatyta");
+        }
+
+        // Exit (arba scale-in) jei Low prakerta stop lygi
+        if (sc.Low[Index] <= p_StopLevel)
+        {
+            bool CanScaleIn = (p_ScaleInCount < MaxScaleIns) && HaveSup &&
+                (BestSupTouches > p_WallTouchesUsed) &&
+                (fabs(ClosePrice - BestSupLevel) / TickSize <= EntryZoneTicks) &&
+                DeltaConfirmsSup;
+
+            if (CanScaleIn)
+            {
+                p_ScaleInCount = p_ScaleInCount + 1;
+                p_EntryBarIndex = Index;
+                p_WallTouchesUsed = BestSupTouches;
+                float NewEntryPrice = BestSupLevel + EntryOffsetTicks * TickSize;
+                p_EntryPrice = NewEntryPrice;
+                p_StopLevel = NewEntryPrice - StopTicks * TickSize;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: SCALE-IN Long (trailing stop pasiektas, bet siena stipresne)");
+                if (AutoTradingActive && Index != p_LastOrderSentBarIndex)
+                {
+                    s_SCNewOrder NewOrder;
+                    NewOrder.OrderQuantity = OrderQuantity;
+                    NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder.Price1 = NewEntryPrice;
+                    sc.BuyEntry(NewOrder);
+                    p_LastOrderSentBarIndex = Index;
+                }
+            }
+            else
+            {
+                RegisterTradeResult((p_StopLevel - p_EntryPrice) / TickSize);
+                LogClosedTradeToCSV("TrailingStop", "Long", (p_StopLevel - p_EntryPrice) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: Trailing STOP pasiektas (long) - EXIT");
+                p_InLong = 0;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+    else if (UseTrailingStop && p_InShort)
+    {
+        float FavorablePrice = sc.Low[Index]; // geriausia kaina short pozicijai
+        float CandidateStop = FavorablePrice + StopTicks * TickSize;
+
+        // TRAILING AKTYVACIJA: analogiskai long'ui, tik priesinga kryptimi.
+        bool TrailingActive = (p_EntryPrice - FavorablePrice) / TickSize >= TrailingActivationTicksDynamic;
+
+        // stop juda tik i apacia (niekada atgal virsun) ir tik pilnu zingsniu,
+        // ir tik jei trailing jau aktyvuotas
+        if (TrailingActive && CandidateStop <= p_StopLevel - TrailingStepTicks * TickSize)
+            p_StopLevel = CandidateStop;
+
+        Subgraph_StopLevel[Index] = p_StopLevel;
+
+        // APSAUGA NUO FANTOMINIU EXIT'U (zr. paaiskinima Long puseje aukscau) - SHORT
+        // pusei tai net PAVOJINGIAU, nes "High >= StopLevel" su StopLevel=0 BUTU VISADA
+        // true (kaina visada > 0), garantuotai sukeliant fantomini exit kiekviena bara.
+        // Butent SITA puse realiai ir buvo pastebeta CSV zurnale (MNQ/MBT +100000+ tick'u
+        // "laimejimai" su MAE=MFE=BarsHeld=0).
+        if (p_StopLevel <= 0.0f)
+        {
+            p_StopLevel = p_EntryPrice + StopTicks * TickSize;
+            if (Input_EnableAlerts.GetYesNo())
+                sc.SetAlert(1, "Wall Delta Tail: PERSPEJIMAS - aptikta nevalidi StopLevel=0 busena (Short), automatiskai atstatyta");
+        }
+
+        // Exit (arba scale-in) jei High prakerta stop lygi
+        if (sc.High[Index] >= p_StopLevel)
+        {
+            bool CanScaleIn = (p_ScaleInCount < MaxScaleIns) && HaveRes &&
+                (BestResTouches > p_WallTouchesUsed) &&
+                (fabs(ClosePrice - BestResLevel) / TickSize <= EntryZoneTicks) &&
+                DeltaConfirmsRes;
+
+            if (CanScaleIn)
+            {
+                p_ScaleInCount = p_ScaleInCount + 1;
+                p_EntryBarIndex = Index;
+                p_WallTouchesUsed = BestResTouches;
+                float NewEntryPrice = BestResLevel - EntryOffsetTicks * TickSize;
+                p_EntryPrice = NewEntryPrice;
+                p_StopLevel = NewEntryPrice + StopTicks * TickSize;
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: SCALE-IN Short (trailing stop pasiektas, bet siena stipresne)");
+                if (AutoTradingActive && Index != p_LastOrderSentBarIndex)
+                {
+                    s_SCNewOrder NewOrder;
+                    NewOrder.OrderQuantity = OrderQuantity;
+                    NewOrder.OrderType = SCT_ORDERTYPE_LIMIT;
+                    NewOrder.Price1 = NewEntryPrice;
+                    sc.SellEntry(NewOrder);
+                    p_LastOrderSentBarIndex = Index;
+                }
+            }
+            else
+            {
+                RegisterTradeResult((p_EntryPrice - p_StopLevel) / TickSize);
+                LogClosedTradeToCSV("TrailingStop", "Short", (p_EntryPrice - p_StopLevel) / TickSize);
+                if (Input_EnableAlerts.GetYesNo())
+                    sc.SetAlert(1, "Wall Delta Tail: Trailing STOP pasiektas (short) - EXIT");
+                p_InShort = 0;
+                p_ScaleInCount = 0;
+                p_PartialExitDone = 0;
+                p_LastOrderWallLevel = 0.0f;
+                p_PositionConfirmed = 0;
+                p_InitialWallDepth = 0.0f;
+                p_ExtendedTargetActive = 0;
+                if (AutoTradingActive) sc.FlattenAndCancelAllOrders();
+            }
+        }
+    }
+    else
+    {
+        Subgraph_StopLevel[Index] = 0.0f;
+    }
+}
